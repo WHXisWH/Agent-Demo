@@ -35,6 +35,15 @@ else
   add_remaining "Install R from https://cran.r-project.org (needed for Core 1-6 analysis; chat and data search work without it)."
 fi
 
+# ---------------------------------------------------------------- Git
+# The app verifies the pinned AZ pack with git, so git must be available.
+if command -v git >/dev/null 2>&1; then
+  echo "[ok] git found"
+else
+  echo "[missing] git"
+  add_remaining "Install git (the app uses it to verify the pinned AZ analysis pack)."
+fi
+
 # ---------------------------------------------------------------- npm install
 if [ "$NODE_OK" = 1 ]; then
   echo "[..] Installing Node dependencies (npm install)"

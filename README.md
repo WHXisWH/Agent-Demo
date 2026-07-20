@@ -12,7 +12,8 @@
 - Based on an early version of the AZ ER Agent Plugin.
 - Uses your own OpenAI-compatible model API key; default model: Qwen `qwen-flash`.
 - **Can do:** run the Core 1–2 analysis, and answer questions about the analysis process and results.
-- **Cannot do:** multimodal input; editing or redrawing figures.
+- **Cannot do:** multimodal input; editing or redrawing figures; full step-by-step interaction.
+- **Roadmap:** these are current MVP-stage limits, not the end goal — the plan is to self-develop on open-source LLMs and reach a Claude Code–level experience (understands free-form requests, reads local files, edits figures, runs multi-step actions).
 
 ### How it works
 
@@ -41,7 +42,7 @@ Type these into the message box:
 
 ### Commands
 
-Requires Node.js 20+ and R installed on the machine.
+Requires Node.js 20+, R, and Git installed on the machine.
 
 | When | Command |
 |---|---|
@@ -69,7 +70,8 @@ Requires Node.js 20+ and R installed on the machine.
 - 基于早期版本的 AZ ER Agent Plugin。
 - 使用你自己的 OpenAI 兼容大模型 API key;默认模型 Qwen `qwen-flash`。
 - **能做:** 跑 Core 1–2 分析,并回答关于分析过程和结果的问题。
-- **不能做:** 多模态输入;改图 / 重绘图表。
+- **不能做:** 多模态输入;改图 / 重绘图表;完整的逐步交互。
+- **后续规划:** 以上是当前 MVP 阶段的限制,不是终点——目标是在开源大模型上自研,做到跟 Claude Code 一样的交互(自由表达都能懂、能读本地文件、能改图、能多步操作)。
 
 ### 工作流程
 
@@ -98,7 +100,7 @@ flowchart TD
 
 ### 指令一览
 
-机器上需已安装 Node.js 20+ 和 R。
+机器上需已安装 Node.js 20+、R 和 Git。
 
 | 场景 | 命令 |
 |---|---|

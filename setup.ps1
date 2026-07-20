@@ -102,6 +102,36 @@ $env:ER_AGENT_AZ_PACK_ROOT = Join-Path $DIR 'external_repos\WHXisWH__AZ'
 $env:ER_AGENT_DATASETS_ROOT = Join-Path $DIR 'datasets'
 if ($Rscript) { $env:ER_AGENT_RSCRIPT = $Rscript }
 
+# ---------------------------------------------------------------- AZ pack self-heal
+# The app verifies the pinned AZ pack with git, and Windows built-in unzip can
+# break the pack's symlink (marketplace\plugins\ERcoding -> ..\..), which makes
+# the git worktree look modified and blocks startup. Restore it before launch.
+$azRoot = $env:ER_AGENT_AZ_ROOT
+if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+  Add-Remaining 'Install Git for Windows from https://git-scm.com (the app uses git to verify the pinned AZ analysis pack), then re-run setup.ps1.'
+} else {
+  $dirty = git -C $azRoot status --porcelain 2>$null
+  if ($dirty) {
+    Write-Host '[..] Restoring the AZ pack (extraction altered it)'
+    git -C $azRoot checkout -- . 2>$null | Out-Null
+    $link = Join-Path $azRoot 'marketplace\plugins\ERcoding'
+    $item = Get-Item $link -Force -ErrorAction SilentlyContinue
+    $isLink = $item -and (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)
+    if (-not $isLink) {
+      try {
+        if (Test-Path $link) { Remove-Item $link -Recurse -Force -ErrorAction SilentlyContinue }
+        New-Item -ItemType SymbolicLink -Path $link -Target '..\..' -ErrorAction Stop | Out-Null
+      } catch {}
+    }
+    $dirty = git -C $azRoot status --porcelain 2>$null
+    if ($dirty) {
+      Add-Remaining 'The AZ pack could not be fully restored (extraction likely broke the marketplace symlink). Re-extract the package with 7-Zip (which keeps symlinks), or run PowerShell as Administrator / enable Windows Developer Mode, then re-run setup.ps1.'
+    } else {
+      Write-Host '[ok] AZ pack restored and consistent'
+    }
+  }
+}
+
 # ---------------------------------------------------------------- Report
 Write-Host ''; HR; Write-Host 'Setup summary'; HR
 if ($Remaining.Count -eq 0) {
