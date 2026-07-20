@@ -1,0 +1,9 @@
+"Response_Endpoint","AUC1 (ADC)","Cave 0-to-event (ADC)","AUC1 (Payload)","Cave 0-to-event (Payload)"
+"Confirmed Response",0.6898,0.1085,0.1382,0.4239
+"ILD (Any Grade)",0.3429,0.0005,0.7021,0.1498
+"Adjudicated ILD",0.4255,0.0014,0.9174,0.0548
+"Stomatitis (Any Grade)",0.0079,0.005,0.4253,0.0079
+"Stomatitis (Grade ≥2)",0.0041,0.0001,0.4156,0.0038
+"Ocular (Any Grade)",0.7808,0.0004,0.6452,0.2579
+"Ocular (Grade ≥2)",0.8443,0.0298,0.5155,0.4699
+"Grade 3+ AE",0.0389,0.0001,0.8822,0.0197

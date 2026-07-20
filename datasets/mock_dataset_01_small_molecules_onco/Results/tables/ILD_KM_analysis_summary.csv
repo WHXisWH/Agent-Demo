@@ -1,0 +1,9 @@
+"Analysis","Group","n","events","event_rate","median_exp","median_time","LogRank_p"
+"Dose Groups","High Dose",32,6,18.8,15.388,295,0.111435632401695
+"Dose Groups","Low Dose",35,2,5.7,11.556,246,0.111435632401695
+"Exposure Quartiles","Q1",17,0,0,6.341,167,0.00000674608764791005
+"Exposure Quartiles","Q2",17,0,0,11.533,306,0.00000674608764791005
+"Exposure Quartiles","Q3",16,0,0,14.481,300,0.00000674608764791005
+"Exposure Quartiles","Q4",17,8,47.1,20.153,216.9,0.00000674608764791005
+"Exposure Two-tiles","Lower 50%",34,0,0,9.969,241,0.00466360834109368
+"Exposure Two-tiles","Upper 50%",33,8,24.2,17.569,293,0.00466360834109368

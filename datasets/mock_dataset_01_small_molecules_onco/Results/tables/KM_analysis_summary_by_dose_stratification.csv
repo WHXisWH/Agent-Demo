@@ -1,0 +1,7 @@
+"Endpoint","Stratification","Dose","n","events","Event_Rate","median_exp","LogRank_p"
+"Duration of Response","Dose Level","High Dose",13,6,46.2,16.6053119782145,0.0130703853256088
+"Duration of Response","Dose Level","Low Dose",15,13,86.7,14.4627699918155,0.0130703853256088
+"Overall Survival","Dose Level","High Dose",32,16,50,13.078266580157,0.341270221648352
+"Overall Survival","Dose Level","Low Dose",35,26,74.3,8.44885578452035,0.341270221648352
+"Progression-Free Survival","Dose Level","High Dose",32,20,62.5,18.766225216303,0.0595108964786173
+"Progression-Free Survival","Dose Level","Low Dose",35,31,88.6,16.6480788308679,0.0595108964786173

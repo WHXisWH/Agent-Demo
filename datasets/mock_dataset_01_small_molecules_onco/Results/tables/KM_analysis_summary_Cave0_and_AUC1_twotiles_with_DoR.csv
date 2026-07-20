@@ -1,0 +1,13 @@
+"Endpoint","Exposure_Metric","Group_Definition","n","events","Event_Rate","median_exp","LogRank_p"
+"Duration of Response","AUC1","Lower 50% (median split)",14,12,85.7,384.487569635417,0.0781475052061446
+"Duration of Response","AUC1","Upper 50% (median split)",14,7,50,624.721928729167,0.0781475052061446
+"Duration of Response","CAVE_0_TO_PFS","Lower 50% (median split)",14,9,64.3,11.3378000799385,0.921043146119725
+"Duration of Response","CAVE_0_TO_PFS","Upper 50% (median split)",14,10,71.4,20.4732209128926,0.921043146119725
+"Overall Survival","AUC1","Lower 50% (median split)",34,27,79.4,403.521703495833,0.0309502889085122
+"Overall Survival","AUC1","Upper 50% (median split)",33,15,45.5,625.286839541667,0.0309502889085122
+"Overall Survival","CAVE_0_TO_OS","Lower 50% (median split)",34,24,70.6,6.40906522064478,0.80801850270377
+"Overall Survival","CAVE_0_TO_OS","Upper 50% (median split)",33,18,54.5,16.4132352929251,0.80801850270377
+"Progression-Free Survival","AUC1","Lower 50% (median split)",34,31,91.2,403.521703495833,0.00370641191014792
+"Progression-Free Survival","AUC1","Upper 50% (median split)",33,20,60.6,625.286839541667,0.00370641191014792
+"Progression-Free Survival","CAVE_0_TO_PFS","Lower 50% (median split)",34,25,73.5,13.1791604735783,0.543822549422779
+"Progression-Free Survival","CAVE_0_TO_PFS","Upper 50% (median split)",33,26,78.8,21.5717662485779,0.543822549422779

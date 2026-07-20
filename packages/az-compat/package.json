@@ -1,0 +1,13 @@
+{
+  "name": "@er-agent/az-compat",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@er-agent/protocol": "*",
+    "@er-agent/tool-runtime": "*"
+  }
+}

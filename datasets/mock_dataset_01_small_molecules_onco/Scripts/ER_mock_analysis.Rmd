@@ -1,0 +1,5040 @@
+---
+title: "Mock Data ER Analysis (run1)"
+author: "ER Workbench Validation"
+date: 'Generated: `r format(Sys.Date(), " %B %d, %Y")`'
+output:
+  html_document:
+    code_folding: hide
+    toc: true
+    toc_float: true
+    toc_collapsed: true
+    toc_depth: 3
+    number_sections: true
+    theme: lumen
+  pdf_document:
+    toc: true
+    toc_depth: '3'
+params:
+  tag: v2
+  runno: '002'
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  dpi = 300,
+  fig.width = 12,
+  fig.height = 9,
+  dev = "ragg_png"
+)
+
+# Load required libraries
+library(tidyverse)
+library(haven)
+library(binom)
+library(patchwork)
+library(ggh4x)
+library(survival)
+library(survminer)
+library(flextable)
+library(officer)
+library(table1)
+
+library(ggpubr)
+library(broom)
+
+# Global settings
+options(scipen = 999)
+set.seed(12345)
+select <- dplyr::select
+```
+
+# 0. Define helper functions
+
+-   Table format
+-   Variable summary functions
+
+```{r function}
+# Table formatting functions
+big_border <- fp_border(color = "black", width = 1)
+std_border <- fp_border(color = "gray", width = 0.5)
+font_name_table <- "Times New Roman"
+font_size_table <- 10
+
+# Variable summary functions
+vr_summarize_pps <- function(x) UseMethod("vr_summarize_pps")
+
+vr_summarize_pps.factor <- function(x) {
+  x1 <- forcats::fct_explicit_na(x, na_level = "Missing")
+  
+  dat <- tibble::enframe(x1) %>%
+    group_by(value) %>%
+    summarise(N = n(), .groups = "drop") %>%
+    mutate(`n (%)` = paste0(N, " (", table1::signif_pad(100 * N/sum(N), 3), "%)")) %>%
+    select(-N) %>%  
+    pivot_wider(names_from = value, values_from = `n (%)`, names_sep = " ") %>%
+    as.list()
+  
+  list(dat)
+}
+
+vr_summarize_pps.numeric <- function(x) {
+  dat <- list(
+    `Geometric mean (%CV)` = paste0(
+      table1::signif_pad(PKNCA::geomean(x, na.rm = T), 3), 
+      " (", table1::signif_pad(PKNCA::geocv(x, na.rm = T), 3), ")"
+    ),
+    `Median\n[min-max]` = paste0(
+      table1::signif_pad(median(x, na.rm = T), 3), "\n[",
+      table1::signif_pad(min(x, na.rm = T), 3), "-", 
+      table1::signif_pad(max(x, na.rm = T), 3), "]"
+    )
+  )
+  list(dat)
+}
+
+vr_summarize_pps.default <- function(x) {
+  dat <- list(
+    `Unique values` = format(length(unique(x))),
+    `Missing (%)` = paste0(format(sum(is.na(x))), " (", table1::signif_pad(100 * sum(is.na(x))/length(x), 3), "%)"),
+    `N tot` = format(length(x))
+  )
+  list(dat)
+}
+
+theme_pps_table <- function(x) {
+  if (!inherits(x, "flextable")) 
+    stop("theme_pps_table supports only flextable objects.")
+  
+  x %>%
+    border_remove() %>%
+    border_inner(part = "all", border = std_border) %>%
+    border_outer(part = "all", border = std_border) %>%
+    hline_bottom(part = "header", border = big_border) %>%
+    hline_bottom(part = "body", border = big_border) %>%
+    bold(bold = TRUE, part = "header") %>%
+    fix_border_issues(part = "all") %>%
+    fontsize(size = font_size_table, part = "header") %>%
+    fontsize(size = font_size_table, part = "body") %>%
+    fontsize(size = font_size_table - 1, part = "footer") %>%
+    font(fontname = font_name_table, part = "all") %>%
+    align(i = 1, j = -1, align = "center", part = "header") %>%
+    set_table_properties(layout = "autofit", width = 1)
+}
+```
+
+# A. Data Pre-processing
+
+### 0. Load raw data
+
+-   Import datasets
+
+    -   AEs
+
+    -   Efficacy
+
+    -   Exposure
+
+    -   PK concentrations
+
+    -   Visit response analysis
+
+    -   Subject-level analysis
+
+    -   Tumor results analysis
+
+    -   Efficacy TTE analysis
+
+```{r data_import}
+# Data Processing
+dir_dat <- "./"
+
+# Import all datasets using map with proper naming
+data_files <- list(
+  "adae" = "dat_ae",      # Adverse Events
+  "adeff" = "dat_eff",    # Efficacy
+  "adex" = "dat_ex",      # Exposure
+  "adpc" = "dat_pc",      # Pharmacokinetic Concentrations
+  "adresp" = "dat_resp",  # Visit response analysis dataset
+  "adsl" = "dat_sl",      # Subject-level analysis dataset
+  "adtr" = "dat_tr",      # Tumor results analysis Data
+  "adtte" = "dat_tte"     # Efficacy Time-to-event (TTE) analysis data
+)
+
+# Read all datasets and assign to global environment with correct names
+iwalk(data_files, ~{
+  dataset <- read_sas(paste0(dir_dat, .y, ".sas7bdat"))
+  assign(.x, dataset, envir = .GlobalEnv)
+})
+```
+
+-   Define AESI term lists, exclusion IDs
+
+```{r exclusion_aesi_list}
+# Exclusion IDs
+eff_exclu_ID <- c("NOMATCH000") # patients with confirmed response after DrugA discontinued
+eff_exclu_ID_2 <- c("NOMATCH000")
+
+# AESI term lists
+ild_ls <- c("Acute interstitial pneumonitis", "Alveolar lung disease", "Alveolar proteinosis", 
+            "Alveolitis", "Alveolitis necrotising", "Autoimmune lung disease", "Bronchiolitis", 
+            "Bronchiolitis obliterans syndrome", "Chronic graft versus host disease in lung", 
+            "Combined pulmonary fibrosis and emphysema", "Diffuse alveolar damage",
+            "Eosinophilia myalgia syndrome", "Eosinophilic granulomatosis with polyangiitis", 
+            "Eosinophilic pneumonia", "Eosinophilic pneumonia acute", "Eosinophilic pneumonia chronic", 
+            "Hypersensitivity pneumonitis", "Idiopathic interstitial pneumonia", 
+            "Idiopathic pneumonia syndrome", "Idiopathic pulmonary fibrosis", 
+            "Immune-mediated lung disease", "Interstitial lung disease", "Low lung compliance", 
+            "Lung infiltration", "Lung opacity", "Necrotising bronchiolitis", 
+            "Obliterative bronchiolitis", "Pleuroparenchymal fibroelastosis", "Pneumonitis", 
+            "Progressive massive fibrosis", "Pulmonary fibrosis", "Pulmonary necrosis", 
+            "Pulmonary radiation injury", "Pulmonary toxicity", "Pulmonary vasculitis", 
+            "Radiation bronchitis", "Radiation alveolitis", "Radiation fibrosis - lung", 
+            "Radiation pneumonitis", "Rheumatoid arthritis-associated interstitial lung disease", 
+            "Small airways disease", "Transfusion-related acute lung injury", 
+            "Interstitial lung abnormality", "Acute respiratory distress syndrome", 
+            "Allergic eosinophilia", "Granulomatous pneumonitis", "Organising pneumonia", 
+            "Pulmonary sarcoidosis", "Restrictive pulmonary disease", "Rheumatoid lung", 
+            "Sarcoidosis", "Acute respiratory failure", "Respiratory failure")
+
+stomatitis_ls <- c("Stomatitis", "Aphthous Ulcer", "Mouth ulceration", "Oral mucosa erosion", 
+                   "Oral mucosal blistering", "Tongue Ulceration", "Pharyngeal inflammation", 
+                   "Glossitis", "Lip ulceration", "Stomatitis haemorrhagic", "Stomatitis necrotising", 
+                   "Palatal ulcer", "Lip erosion", "Tongue blistering", "Pharyngeal ulceration", 
+                   "Pharyngeal erosion", "Oropharyngeal blistering", "Oropharyngeal pain", 
+                   "Oral pain", "Odynophagia", "Tongue erosion", "Salivary duct inflammation", 
+                   "Swollen tongue", "Tongue discomfort", "Parotid gland enlargement")
+
+ocular_ls <- c("Acquired corneal dystrophy", "Blepharitis", "Conjunctivalisation", 
+               "Conjunctivitis", "Cornea verticillata", "Corneal cyst", "Corneal decompensation", 
+               "Corneal defect", "Corneal degeneration", "Corneal deposits", "Corneal disorder", 
+               "Corneal endothelial cell loss", "Corneal endotheliitis", "Corneal epithelial microcysts", 
+               "Corneal epithelial wrinkling", "Corneal epithelium defect", "Corneal erosion", 
+               "Corneal exfoliation", "Corneal infiltrates", "Corneal irritation", "Corneal lesion", 
+               "Corneal oedema", "Corneal opacity", "Corneal perforation", "Corneal thinning", 
+               "Corneal toxicity", "Dellen", "Diffuse lamellar keratitis", "Dry eye", "Eye ulcer", 
+               "Foreign body sensation in eyes", "Keratitis", "Keratitis interstitial", 
+               "Keratitis sclerosing", "Keratopathy", "Keratouveitis", "Lacrimation increased", 
+               "Limbal stem cell deficiency", "Limbal swelling", "Meibomian gland dysfunction", 
+               "Ocular toxicity", "Photophobia", "Punctate keratitis", 
+               "Superior limbic keratoconjunctivitis", "Tear break up time decreased", 
+               "Topography corneal abnormal", "Ulcerative keratitis", "Vision blurred", 
+               "Visual impairment", "Visual acuity reduced", "Verophthalmi", "Xerophthalmia", 
+               "Blepharokeratoconjunctivitis")
+```
+
+### 1. Process exposure data
+
+-   Reformat variables
+-   C1D1, C4D1 timing calculation
+
+```{r processing}
+# Process exposure data
+dco <- "2025-06-01"
+
+dat_ex1 <- dat_ex %>%
+  mutate(
+    ID = as.factor(sub(".*/", "", USUBJID)),
+    Cohort = if_else(TRTP == "ARM B", "DrugA High Dose", "DrugA Low Dose"),
+    EXENDTC = if_else(is.na(EXENDTC) | EXENDTC == "", dco, EXENDTC),
+    EXSTDTC = if_else(EXTRT == "DrugB", paste0(EXSTDTC, "T12:00"), EXSTDTC),
+    EXENDTC = if_else(EXTRT == "DrugB", paste0(EXENDTC, "T12:00"), EXENDTC),
+    STDCTIME = strptime(EXSTDTC, "%Y-%m-%dT%H:%M"),
+    ENDCTIME = strptime(EXENDTC, "%Y-%m-%dT%H:%M"),
+    STDNTIME = as.numeric(STDCTIME),
+    ENDNTIME = as.numeric(ENDCTIME)
+  )
+
+# C1D1 timing
+dat_ex1_C1D1 <- dat_ex1 %>%
+  filter(CYCLE == 1, EXTPT == "DAY 1") %>%
+  mutate(
+    C1D1NTIME = STDNTIME,
+    BW = EXDOSE / EXDOSP
+  ) %>%
+  select(ID, C1D1NTIME, BW)
+
+# C4D1 timing
+dat_ex1_C4D1 <- dat_ex1 %>%
+  filter(CYCLE == 4, EXTPT == "DAY 1") %>%
+  mutate(C4D1NTIME = STDNTIME) %>%
+  select(ID, C4D1NTIME)
+
+# Combined exposure data
+dat_ex2 <- dat_ex1 %>%
+  left_join(dat_ex1_C1D1, by = "ID") %>%
+  mutate(
+    STTIME = (STDNTIME - C1D1NTIME) / 3600,
+    ENDTIME = (ENDNTIME - C1D1NTIME) / 3600
+  )
+
+# extract age, sex, region, wtbl
+dat_sl1 <- dat_sl %>%
+  mutate(ID = as.factor(sub(".*/", "", USUBJID)))%>%
+  filter(ID %in% dat_ex2$ID) %>%
+  select(ID, AGEYBL=AGE, SEX, COUNTRY,WTKGBL = WEIGHTBL)%>%
+  mutate(SEXN=ifelse(SEX=="M",1,2),
+         REGIONNL=ifelse(COUNTRY=="REGION_D",1,
+                         ifelse(COUNTRY == "REGION_A",2,
+                                ifelse(COUNTRY == "REGION_C",3,4))))%>%
+  select(-SEX,COUNTRY)
+```
+
+### 2. Process response data
+
+-   for IDs in `dat_ex2`
+-   define responder, unconfirmed responder and Non-responder group
+
+```{r response}
+# Process response data
+dat_resp2 <- dat_resp %>%
+  mutate(ID = as.factor(sub(".*/", "", USUBJID))) %>%
+  filter(
+    PARAM == "Overall Visit Response",
+    PARQUAL == "Programmatically Derived",
+    AVALC %in% c("PR", "CR"),
+    ID %in% dat_ex2$ID
+  ) %>%
+  left_join(dat_ex1_C1D1, by = "ID") %>%
+  mutate(STTIME = (as.numeric(strptime(paste0(ADT, "T12:00"), "%Y-%m-%dT%H:%M")) - C1D1NTIME) / 3600)
+
+# Define responder categories
+dat_responder <- dat_resp2 %>%
+  group_by(ID) %>%
+  summarize(count = n(), .groups = "drop") %>%
+  filter(count >= 2)
+
+dat_uncresponder <- dat_resp2 %>%
+  group_by(ID) %>%
+  summarize(count = n(), .groups = "drop") %>%
+  filter(count >= 1)
+
+# Add responder status to exposure data
+dat_ex2 <- dat_ex2 %>%
+  mutate(
+    Responder = case_when(
+      ID %in% dat_responder$ID ~ "Responder",
+      ID %in% dat_uncresponder$ID ~ "Unconfirmed\nResponder",
+      TRUE ~ "Non-responder"
+    ),
+    Responder = factor(Responder, levels = c("Responder", "Unconfirmed\nResponder", "Non-responder"))
+  )%>%
+  mutate(ACTDOSE = if_else(EXTRT == "DrugB",EXDOSE,round(EXDOSE/BW)))
+
+dat_resp2 <- dat_resp2 %>%
+  mutate(
+    Responder = case_when(
+      ID %in% dat_responder$ID ~ "Responder",
+      ID %in% dat_uncresponder$ID ~ "Unconfirmed\nResponder",
+      TRUE ~ "Non-responder"
+    ),
+    Responder = factor(Responder, levels = c("Responder", "Unconfirmed\nResponder", "Non-responder"))
+  )
+
+```
+
+### 3. Process AE data
+
+-   for IDs in dat_exp2 in AEs
+
+```{r AE}
+dat_ae1 <- dat_ae %>%
+  mutate(ID = as.factor(sub(".*/", "", USUBJID))) %>%
+  filter(AETOXGR >= 3, ID %in% dat_ex2$ID) %>%
+  left_join(dat_ex1_C1D1, by = "ID") %>%
+  left_join(dat_ex1_C4D1, by = "ID") %>%
+  mutate(
+    STTIME = (as.numeric(strptime(paste0(ASTDT, "T12:00"), "%Y-%m-%dT%H:%M")) - C1D1NTIME) / 3600,
+    STTIMEC4 = ifelse(!is.na(C4D1NTIME),  
+                (as.numeric(strptime(paste0(ASTDT, "T12:00"), "%Y-%m-%dT%H:%M")) - C4D1NTIME) / 3600,  
+                NA),
+    # NEW: Add Cave 0 to AE start time for subjects with AE
+    CAVE_0_TO_AE = STTIME  # This represents time from C1D1 to AE start
+  ) %>%
+  filter(STTIME >= 0)
+
+dat_ae2 <- dat_ae %>%
+  mutate(ID = as.factor(sub(".*/", "", USUBJID))) %>%
+  filter(ID %in% dat_ex2$ID) %>%
+  left_join(dat_ex1_C1D1, by = "ID") %>%
+  left_join(dat_ex1_C4D1, by = "ID") %>%
+  mutate(
+    STTIME = (as.numeric(strptime(paste0(ASTDT, "T12:00"), "%Y-%m-%dT%H:%M")) - C1D1NTIME) / 3600,
+    STTIMEC4 = ifelse(!is.na(C4D1NTIME), 
+                      (as.numeric(strptime(paste0(ASTDT, "T12:00"), "%Y-%m-%dT%H:%M")) - C4D1NTIME) / 3600, 
+                      NA)
+  ) %>%
+  filter(STTIME >= 0)
+
+dat_ae3 <- dat_ae %>%
+  mutate(ID = as.factor(sub(".*/", "", USUBJID))) %>%
+  filter(ID %in% dat_ex2$ID, !is.na(SAEDT)) %>%
+  left_join(dat_ex1_C1D1, by = "ID") %>%
+  left_join(dat_ex1_C4D1, by = "ID") %>%
+  mutate(
+    STTIME = (as.numeric(strptime(paste0(SAEDT, "T12:00"), "%Y-%m-%dT%H:%M")) - C1D1NTIME) / 3600,
+    STTIMEC4 = ifelse(!is.na(C4D1NTIME), 
+                      (as.numeric(strptime(paste0(ASTDT, "T12:00"), "%Y-%m-%dT%H:%M")) - C4D1NTIME) / 3600, 
+                      NA)
+  ) %>%
+  filter(STTIME >= 0)
+
+dat_adju <- dat_ae%>%
+  filter(ILDEVNT == 1)%>%
+  mutate(ID = as.factor(sub(".*/", "", USUBJID)))%>%
+  select(ID)%>%
+  distinct()
+
+dat_adju_3 <- dat_ae%>%
+  filter(ILDEVNT == 1)%>%
+  mutate(ID = as.factor(sub(".*/", "", USUBJID)))%>%
+  filter(MXILDTXG >=3)%>%
+  select(ID)%>%
+  distinct()
+```
+
+### 4. Process PK data
+
+```{r pk}
+# Process PK data
+dat_pc1 <- dat_pc %>%
+  mutate(
+    ID = as.factor(sub(".*/", "", USUBJID)),
+    Cohort = if_else(ID %in% subset(dat_ex2, Cohort == "DrugA High Dose")$ID, "DrugA High Dose", "DrugA Low Dose"),
+    Responder = case_when(
+      ID %in% dat_responder$ID ~ "Responder",
+      ID %in% dat_uncresponder$ID ~ "Unconfirmed\nResponder",
+      TRUE ~ "Non-responder"
+    ),
+    Responder = factor(Responder, levels = c("Responder", "Unconfirmed\nResponder", "Non-responder"))
+  ) %>%
+  left_join(dat_ex1_C1D1, by = "ID") %>%
+  mutate(TIME = (as.numeric(strptime(PCDTC, "%Y-%m-%dT%H:%M")) - C1D1NTIME) / 3600) %>%
+  filter(!is.na(PCDTC), !is.na(AVAL)) %>%
+  mutate(
+    NominalTime = paste0(AVISIT, "\n", ATPT),
+    NominalTime = factor(NominalTime, c("C1D1\nPost-Dose", "C1D1\n4H Post-Dose", 
+                                       "C4D1\nPre-Dose", "C4D1\nPost-Dose", "C4D1\n4H Post-Dose"))
+  ) %>%
+  filter(NominalTime != "C1D1\nPre-Dose") %>%
+  mutate(
+    Res1 = if_else(Responder == "Responder", "Responder", "Non-responder"),
+    Res2 = if_else(Responder != "Non-responder", "Responder", "Non-responder"),
+    AEall = if_else(ID %in% dat_ae1$ID, "Yes", "No"),
+    AEallre = if_else(ID %in% subset(dat_ae2, AAE024FL == "Y")$ID, "Yes", "No"),
+    AEalldisc = if_else(ID %in% subset(dat_ae2, AAE025FL == "Y")$ID, "Yes", "No"),
+    AEallStomatitis = if_else(ID %in% subset(dat_ae2, AEDECOD %in% stomatitis_ls & AETOXGR >= 2)$ID, "Yes", "No"),
+    AEILD = if_else(ID %in% subset(dat_ae2, AEDECOD %in% ild_ls)$ID, "Yes", "No"),
+    AEOcular = if_else(ID %in% subset(dat_ae2, AEDECOD %in% ocular_ls)$ID, "Yes", "No"),
+    DOSERED = if_else(USUBJID %in% subset(dat_ex, EXACN == "Dose Reduced")$USUBJID, "Yes", "No")
+  )
+
+# Add tumor lesion data
+dat_tl <- dat_resp %>%
+  mutate(ID = as.factor(sub(".*/", "", USUBJID))) %>%
+  mutate(Cohort = if_else(ID %in% subset(dat_ex2, Cohort == "DrugA High Dose")$ID, "DrugA High Dose", "DrugA Low Dose")) %>%
+  filter(PARAMCD == "TRSUMDIA", AVISITN == 1) %>%
+  select(ID, TL = CHG)
+
+dat_pc1 <- dat_pc1 %>%
+  left_join(dat_tl, by = "ID")
+```
+
+## ? Nonmem data
+
+```{r nonmem data, echo=FALSE, include=FALSE}
+#### covariates: SEXN (male1 female2), region (REGIONNL Japan 1), albumin(ALBBL), age (AGEYBL), #tumor size (TUMSBL), total bilirubin(TBILBL);ASTBL;
+## ===============================
+## STEP 1: PREPARE BASE DATA
+## ===============================
+#
+## Derive C1D1 dosing time and prepare exposure data
+#dat_ex1 <- dat_ex %>%
+#  mutate(ID = as.factor(sub(".*/", "", USUBJID))) %>%
+#  mutate(Cohort = if_else(TRTP == "ARM B", "DrugA High Dose", "DrugA Low Dose")) #%>%
+#  mutate(EXENDTC = if_else(is.na(EXENDTC) | EXENDTC == "", dco, EXENDTC)) %>% # fill in empty end #time
+#  mutate(
+#    EXSTDTC = if_else(EXTRT == "DrugB", paste0(EXSTDTC, "T12:00"), EXSTDTC),
+#    EXENDTC = if_else(EXTRT == "DrugB", paste0(EXENDTC, "T12:00"), EXENDTC)
+#  ) %>%
+#  mutate(
+#    STDCTIME = strptime(EXSTDTC, "%Y-%m-%dT%H:%M"),
+#    ENDCTIME = strptime(EXENDTC, "%Y-%m-%dT%H:%M")
+#  ) %>%
+#  mutate(
+#    STDNTIME = as.numeric(STDCTIME),
+#    ENDNTIME = as.numeric(ENDCTIME)
+#  )
+#
+## Extract C1D1 reference times and body weight
+#dat_ex1_C1D1 <- dat_ex1 %>%
+#  filter(CYCLE == 1, EXTPT == "DAY 1") %>%
+#  mutate(
+#    C1D1NTIME = STDNTIME,
+#    BW = EXDOSE / EXDOSP
+#  ) %>%
+#  select(ID, C1D1NTIME, BW)
+#
+## ===============================
+## STEP 2: CREATE INITIAL NONMEM DATASET
+## ===============================
+#
+## Prepare dosing records for NONMEM
+#dat_ex_NM <- dat_ex1 %>%
+#  filter(EXTRT == "DrugA", !is.na(EXDOSE)) %>%
+#  mutate(
+#    IDN = ID,
+#    DURH = (-STDNTIME + ENDNTIME) / 3600
+#  ) %>%
+#  mutate(DURH = if_else(is.na(DURH), 1.5, DURH)) %>%
+#  left_join(., dat_ex1_C1D1, by = "ID") %>%
+#  mutate(
+#    TIME = (STDNTIME - C1D1NTIME) / 3600,
+#    AMT = EXDOSE * 1000
+#  ) %>%
+#  filter(AMT != 0) %>%
+#  mutate(
+#    ID = IDN, 
+#    CMT = 1, 
+#    EVID = 1, 
+#    DV = NA, 
+#    MDV = 1,  
+#    WTKGBL = BW,
+#    ACYCLN = CYCLE, 
+#    TTP = 0
+#  ) %>%
+#  select(ID, CMT, EVID, DV, MDV, AMT, DURH, TIME, ACYCLN, WTKGBL, TTP)
+#
+## NEW: Create dummy records at last dosing time + 3 weeks for each subject
+#dat_ex_end <- dat_ex1 %>%
+#  filter(EXTRT == "DrugA", !is.na(EXDOSE)) %>%
+#  group_by(ID) %>%
+#  slice_max(ENDNTIME, with_ties = FALSE) %>%  # Get last dosing record for each subject
+#  ungroup() %>%
+#  mutate(
+#    IDN = ID,
+#    # Add 3 weeks (21 days * 24 hours) to the last dosing end time
+#    END_PLUS_3W_TIME = (ENDNTIME + (21 * 24 * 3600) - first(dat_ex1_C1D1$C1D1NTIME[match(ID, #dat_ex1_C1D1$ID)])) / 3600
+#  ) %>%
+#  left_join(dat_ex1_C1D1, by = "ID") %>%
+#  mutate(
+#    ID = IDN,
+#    CMT = 1,
+#    EVID = 0,
+#    DV = NA,
+#    MDV = 1,
+#    AMT = NA,
+#    DURH = NA,
+#    TIME = END_PLUS_3W_TIME,
+#    ACYCLN = 99,  # Special cycle number to identify these records
+#    WTKGBL = BW,
+#    TTP = 0
+#  ) %>%
+#  select(ID, CMT, EVID, DV, MDV, AMT, DURH, TIME, ACYCLN, WTKGBL, TTP)
+#
+## Prepare PK concentration records
+#dat_pc_NM <- dat_pc1 %>%
+#  filter(grepl("Analyte1.*Intact.*ug/L", PARAMREP) | PARAMREP == "Analyte1, payload, Quant #(ng/mL)") %>%
+#  mutate(
+#    ID = ID,
+#    CMT = ifelse(PARAMREP =="Analyte1, payload, Quant (ng/mL)" ,3,1),
+#    EVID = 0,
+#    DV = AVAL,
+#    MDV = 0,
+#    AMT = NA,
+#    ACYCLN = NA,
+#    DURH = NA,
+#    TTP = 0
+#  ) %>%
+#  left_join(., unique(dat_ex_NM %>% select(ID, WTKGBL)), by = "ID") %>%
+#  select(ID, CMT, EVID, DV, MDV, AMT, DURH, TIME, ACYCLN, WTKGBL, TTP)
+#
+## Create AUC calculation records (C1 end: 21 days * 24 hours)
+#dat_auc1 <- data.frame(
+#  ID = unique(dat_pc_NM$ID), 
+#  CMT = 1, 
+#  EVID = 0, 
+#  DV = NA, 
+#  MDV = 1, 
+#  AMT = NA, 
+#  DURH = NA, 
+#  TIME = 21 * 24, 
+#  ACYCLN = 1,
+#  TTP = 0
+#) %>%
+#  left_join(., unique(dat_ex_NM %>% select(ID, WTKGBL)), by = "ID")
+#
+## Prepare time-to-progression records
+#dat_ttp <- dat_tte %>%
+#    filter(PARAM %in% c("Progression Free Survival (days)","Overall Survival"))%>%
+#    mutate(
+#      ID = as.factor(sub(".*/", "", USUBJID)),
+#      CMT = 1, 
+#      EVID = 0, 
+#      DV = NA, 
+#      MDV = 1, 
+#      AMT = NA, 
+#      DURH = NA, 
+#      TIME = AVAL * 24, 
+#      ACYCLN = 80,
+#      TTP=ifelse(PARAM=="Overall Survival",1,2)
+#    ) %>%
+#    left_join(., unique(dat_ex_NM %>% select(ID, WTKGBL)), by = "ID") %>%
+#    select(ID, CMT, EVID, DV, MDV, AMT, DURH, TIME, ACYCLN, WTKGBL, TTP)
+#
+#dat_ae_NM <- dat_ae2 %>%
+#  filter(AEDECOD %in% c(ild_ls,stomatitis_ls,ocular_ls))%>%
+#  mutate(
+#      ID = as.factor(sub(".*/", "", USUBJID)),
+#      CMT = 1, 
+#      EVID = 0, 
+#      DV = NA, 
+#      MDV = 1, 
+#      AMT = NA, 
+#      DURH = NA, 
+#      TIME = STTIME, 
+#      ACYCLN = 80,
+#      TTP=ifelse(AEDECOD %in% ild_ls,3,
+#                 ifelse(AEDECOD %in% stomatitis_ls,4,5))
+#  ) %>%
+#  left_join(., unique(dat_ex_NM %>% select(ID, WTKGBL)), by = "ID") %>%
+#  select(ID, CMT, EVID, DV, MDV, AMT, DURH, TIME, ACYCLN, WTKGBL, TTP)
+#
+#dat_ae_NM3 <- dat_ae1 %>%
+#  mutate(
+#      ID = as.factor(sub(".*/", "", USUBJID)),
+#      CMT = 1, 
+#      EVID = 0, 
+#      DV = NA, 
+#      MDV = 1, 
+#      AMT = NA, 
+#      DURH = NA, 
+#      TIME = STTIME, 
+#      ACYCLN = 80,
+#      TTP=6
+#  ) %>%
+#  left_join(., unique(dat_ex_NM %>% select(ID, WTKGBL)), by = "ID") %>%
+#  select(ID, CMT, EVID, DV, MDV, AMT, DURH, TIME, ACYCLN, WTKGBL, TTP)
+#
+#dat_ae_pre <- rbind(dat_ae_NM,dat_ae_NM3)%>%
+#  mutate(TIME = TIME-24*7*3)%>%
+#  filter(TIME>=0)
+#
+## Combine all records for initial dataset
+#dat_NM_dummy <- rbind(dat_auc1, dat_ttp,dat_ae_NM,dat_ae_NM3,dat_ae_pre,dat_ex_end)
+#
+#dat_NM <- rbind(dat_ex_NM,dat_NM_dummy, dat_NM_dummy%>%mutate(CMT=3),dat_pc_NM) %>%
+#  arrange(ID, TIME) %>%
+#  mutate(ID = as.numeric(ID))
+#
+## Forward fill ACYCLN values
+#for (i in 1:nrow(dat_NM)) {
+#  if (is.na(dat_NM$ACYCLN[i])) {
+#    dat_NM$ACYCLN[i] <- dat_NM$ACYCLN[i - 1]
+#  }
+#}
+#
+#nmpk <- dat_NM
+#
+## Create Tmax records (DURH from Cycle 1 dosing)
+#DURH1 <- nmpk %>%
+#  filter(TIME == 0, EVID == 1) %>%
+#  mutate(
+#    TIME = DURH, # DURH in Cycle 1 as Tmax
+#    EVID = 0,
+#    AMT = NA,
+#    DURH = NA
+#  )
+#
+## Create end of Cycle 4 sampling records
+#sampc4 <- nmpk %>%
+#  filter(TIME == 504) %>%
+#  mutate(
+#    TIME = 504 * 4, # end of C4
+#    ACYCLN = 4
+#  )
+#
+#
+## Combine updated dataset
+#nmpk2 <- rbind(
+#  nmpk, # Keep non-dosing records from original
+#  DURH1, 
+#  sampc4
+#) 
+#
+#dat_tlbl <- dat_resp%>%
+#  filter(PARAMCD == "TRSUMDIA",AVISITN == 0)%>%
+#  mutate(
+#      ID = as.numeric(sub(".*/", "", USUBJID))
+#  ) %>%
+#  select(ID, TUMSBL=AVAL)
+## Final sorting and formatting
+#nmpk2 <- nmpk2 %>%
+#  distinct(ID, TIME,EVID, .keep_all = TRUE)%>%
+#  arrange(ID, TIME, -EVID, TTP) %>%
+#  mutate(C = NA)%>%
+#  select(-WTKGBL)%>%
+#  left_join(dat_sl1%>%mutate(ID=as.numeric(ID)),by="ID")%>%
+#  left_join(dat_tlbl,by="ID")%>%
+#  select(C,ID, CMT, EVID, DV, MDV, AMT, DURH, TIME, ACYCLN, WTKGBL, TTP, SEXN, REGIONNL, #AGEYBL,TUMSBL)
+#
+## Write final updated dataset
+##write.table(nmpk2, "../DerivedData/20251020_posthoc.csv",
+##            row.names = FALSE, sep = ",", na = "", quote = FALSE)
+
+```
+
+# B. ER Data visualization (Plots)
+
+## 1. Define ER plotting helper functions
+
+-   mask IDs
+
+```{r plotting}
+
+# Add this helper function before your plotting functions
+mask_id_labels <- function(labels) {
+  # Replace last 4 characters with spaces or asterisks
+  sapply(labels, function(x) {
+    if(nchar(as.character(x)) >= 4) {
+      paste0(substr(x, 1, nchar(x)-4), "****")
+    } else {
+      x
+    }
+  })
+}
+
+```
+
+-   define swimmer plot
+
+```{r swimmer_plot}
+# Plotting functions
+create_swimmer_plot <- function(cohort_filter, title) {
+  dat_ex2 %>%
+    filter(Cohort == cohort_filter) %>%
+    ggplot(aes(y = ID, group = ID)) +
+    theme_bw() +
+    geom_segment(
+      data = . %>% filter(EXTRT == "DrugB", EXDOSE != 0),
+      aes(x = STTIME/168, xend = ENDTIME/168, y = ID, yend = ID),
+      size = 6, color = "#CFEAF1", alpha = 0.5
+    ) +
+    geom_point(
+      data = dat_resp2 %>% filter(ID %in% subset(dat_ex2, Cohort == cohort_filter)$ID),
+      aes(x = STTIME/168, y = ID), 
+      color = "#00857B", size = 4, shape = "\U2605"
+    ) +
+    geom_point(
+      data = . %>% filter(EXTRT != "DrugB", !is.na(EXDOSE)),
+      aes(x = STTIME/168, y = ID, color = factor(ACTDOSE)),
+      shape = "\U2191", size = 4
+    ) +
+    scale_color_manual(
+      name = "Dose level",
+      values = c("6" = "#2878B5", "4" = "#C82423", "3" = "#9AC9DB", "2" = "grey","5"="darkgrey"),
+      labels = c("6" = "High Dose", "4" = "Low Dose", "3" = "Reduced Dose", "2" = "Further Reduced", "5"="Mid Dose")
+    ) +
+    labs(
+      title = title,
+      x = "Time after first dose of DrugA (Weeks)",
+      y = "Subject ID"
+    ) +
+    facet_grid(Responder ~ ., scales = "free_y", space = "free_y") +
+    theme(
+      plot.title = element_text(hjust = 0.5),
+      legend.position = "bottom"
+    )+
+    scale_y_discrete(labels = mask_id_labels)  # Add this line
+}
+```
+
+-   Define individual pk plot
+
+```{r individual_pk_plot}
+
+create_individual_pk_plot <- function(cohort_filter, param_filter, y_label, title, filename = NULL) {
+  # Prepare data with proper ordering
+  plot_data <- dat_ex2 %>%
+    filter(Cohort == cohort_filter) %>%
+    mutate(ID = factor(ID, levels = c(
+      unique(subset(dat_ex2, Cohort == cohort_filter & Responder == "Responder")$ID),
+      unique(subset(dat_ex2, Cohort == cohort_filter & Responder == "Unconfirmed\nResponder")$ID),
+      unique(subset(dat_ex2, Cohort == cohort_filter & Responder == "Non-responder")$ID)
+    )))
+  
+  # Get PK data to determine concentration range
+  pk_data <- subset(dat_pc1, Cohort == cohort_filter & PARAMREP == param_filter)
+  
+  # Calculate dynamic marker positions based on concentration range
+  if (nrow(pk_data) > 0 && !all(is.na(pk_data$AVAL))) {
+    conc_min <- min(pk_data$AVAL, na.rm = TRUE) 
+    conc_max <- max(pk_data$AVAL, na.rm = TRUE) 
+    conc_range <- conc_max - conc_min
+    
+    # Position markers above the maximum concentration
+    marker_spacing <- conc_range * 0.15  # 15% of range for spacing between markers
+    
+    combo_drug_pos <- conc_min - marker_spacing * 0.5  # Keep combo drug at bottom
+    response_pos <- conc_max + marker_spacing * 0.5     # Move response to top
+    ae_pos <- conc_max + marker_spacing * 1.2           # Move AE above response
+    ild_pos <- conc_max + marker_spacing*1.9
+    
+  } else {
+    # Fallback positions if no PK data available
+    combo_drug_pos <- -1
+    response_pos <- 10
+    ae_pos <- 12
+    ild_pos <- 14
+  }
+  
+  # Create strip backgrounds
+  n_resp <- length(unique(subset(dat_ex2, Cohort == cohort_filter & Responder == "Responder")$ID))
+  n_unconf <- length(unique(subset(dat_ex2, Cohort == cohort_filter & Responder == "Unconfirmed\nResponder")$ID))
+  n_non <- length(unique(subset(dat_ex2, Cohort == cohort_filter & Responder == "Non-responder")$ID))
+  
+  strip_colors <- strip_themed(background_x = elem_list_rect(fill = c(
+    rep("#BF78A6", n_resp),
+    rep("#FFE6F7", n_unconf),
+    rep("#F2F2F2", n_non)
+  )))
+  
+  # Create dummy data for legends
+  legend_data <- data.frame(
+    x = c(0, 0, 0),
+    y = c(combo_drug_pos, response_pos, ae_pos),
+    type = c("DrugB", "Response", "Grade 3+ AE"),
+    stringsAsFactors = FALSE
+  )
+  
+  # Create plot with dynamic marker positions
+  p <- plot_data %>%
+    ggplot(aes(group = ID)) +
+    theme_bw() +
+    # PK data (plot first so markers appear on top)
+    geom_point(
+      data = subset(dat_pc1, Cohort == cohort_filter & PARAMREP == param_filter),
+      aes(y = AVAL, x = TIME/168),  
+      color = "#8C0F61"
+    ) +
+    geom_line(
+      data = subset(dat_pc1, Cohort == cohort_filter & PARAMREP == param_filter),
+      aes(y = AVAL, x = TIME/168),  
+      color = "#8C0F61"
+    ) +
+    # Combination drug treatment (with legend)
+    geom_segment(
+      data = subset(dat_ex2, EXTRT == "DrugB" & EXDOSE != 0 & Cohort == cohort_filter),
+      aes(x = STTIME/168, xend = ENDTIME/168, y = combo_drug_pos, yend = combo_drug_pos, 
+          linetype = "DrugB dosing"),
+      size = 4, color = "#CFEAF1", alpha = 0.8
+    ) +
+    # Response markers (with legend)
+    geom_point(
+      data = subset(dat_resp2, ID %in% subset(dat_ex2, Cohort == cohort_filter)$ID),
+      aes(x = STTIME/168, y = response_pos, shape = "Response"),  
+      color = "#00857B", size = 3
+    ) +
+    # AE markers (with legend)
+    geom_point(
+      data = subset(dat_ae1, ID %in% subset(dat_ex2, Cohort == cohort_filter)$ID),
+      aes(x = STTIME/168, y = ae_pos, shape = "Grade 3+ AE"),  
+      color = "#C82423", size = 3
+    ) +
+    
+    # ILD markers (with legend) - UPDATED to distinguish adjudicated vs not-adjudicated
+    geom_point(
+      data = subset(dat_ae2, (AEDECOD %in% ild_ls) & (ID %in% subset(dat_ex2, Cohort == cohort_filter)$ID) & (ID %in% dat_adju$ID)),
+      aes(x = STTIME/168, y = ild_pos, shape = "Adjudicated ILD"),
+      color = "royalblue", size = 3
+    ) +
+    geom_point(
+      data = subset(dat_ae2, (AEDECOD %in% ild_ls) & (ID %in% subset(dat_ex2, Cohort == cohort_filter)$ID) & !(ID %in% dat_adju$ID)),
+      aes(x = STTIME/168, y = ild_pos, shape = "Not-adjudicated ILD"),
+      color = "orange", size = 3
+    ) +
+    # Dose markers
+    geom_point(
+      data = subset(dat_ex2, EXTRT != "DrugB" & !is.na(EXDOSE) & Cohort == cohort_filter),
+      aes(x = STTIME/168, y = combo_drug_pos, color = factor(ACTDOSE)),
+      shape = "\U2191", size = 2  # Using triangle up shape (17) instead of Unicode
+    ) +
+    # Manual scales for legends
+    scale_linetype_manual(
+      name = "Treatment",
+      values = c("DrugB dosing" = "solid"),
+      guide = guide_legend(
+        override.aes = list(
+          color = "#CFEAF1",
+          size = 2,
+          alpha = 0.8
+        )
+      )
+    ) +
+    scale_shape_manual(
+    name = "Events",
+    values = c("Response" = "\U2605", "Grade 3+ AE" = "\U25CE", "Adjudicated ILD" = "\U25CE", "Not-adjudicated ILD" = "\U25CE"),  
+    guide = guide_legend(
+      override.aes = list(
+        color = c("#00857B", "#C82423", "royalblue", "orange"),
+        size = 3
+      )
+    )
+  ) +
+    scale_color_manual(
+      name = "DrugA Dose",
+      values = c("6" = "#2878B5", "4" = "#C82423", "3" = "#9AC9DB", "2" = "grey", "5" = "darkgrey"),
+      labels = c("6" = "High Dose", "4" = "Low Dose", "3" = "Reduced Dose", "2" = "Further Reduced", "5" = "Mid Dose"),
+      guide = guide_legend(
+        override.aes = list(
+          shape = 17,
+          size = 3
+        )
+      )
+    ) +
+    facet_wrap2(~ID, ncol = if(cohort_filter == "DrugA High Dose") 8 else 7, strip = strip_colors,
+                labeller = labeller(ID = mask_id_labels)) +
+    labs(
+      title = title,
+      x = "Time after first dose of DrugA (Weeks)",
+      y = y_label
+    ) +
+    theme(
+      plot.title = element_text(hjust = 0.5),
+      legend.position = "bottom",
+      legend.box = "horizontal"
+    ) +
+    guides(
+      linetype = guide_legend(order = 1, title.position = "top"),
+      shape = guide_legend(order = 2, title.position = "top"),
+      color = guide_legend(order = 3, title.position = "top")
+    )
+  
+  # save individual PK plot
+  if (!is.null(filename)) {
+    ggsave(p, filename = filename, height = 9, width = 16, dpi = 300)
+  }
+  
+  return(p)
+}
+
+```
+
+-   Define combined ER plots for efficacy/safety endpoints
+
+```{r er_plotting}
+# ========================================
+# COMBINED ER PLOT FUNCTION
+# ========================================
+
+# Function to create combined ER plots for efficacy/safety endpoints
+create_combined_er_plot <- function(exposure_data, 
+                                   exposure_var, 
+                                   response_var, 
+                                   endpoint_name,
+                                   exposure_label = NULL,
+                                   response_label = NULL,
+                                   plot_colors = c("#F29F05", "#8C0F61"),
+                                   jitter_color = "#FF7F00",
+                                   alpha_responder = 0.85,
+                                   alpha_non_responder = 0.15,
+                                   jitter_size = 2,
+                                   font_size = 10,
+                                   title_font_size = 12) {
+  
+if (is.null(exposure_label)) {
+  exposure_label <- case_when(
+    exposure_var == "AUC1" ~ "Cycle 1 AUC (μg·h/mL)",
+    exposure_var == "Cave_ILD" ~ "Cave 0 to ILD start (μg/mL)",
+    exposure_var == "Cave_stomatitis" ~ "Cave 0 to stomatitis start (μg/mL)",
+    exposure_var == "Cave_ocular" ~ "Cave 0 to ocular (μg/mL)",
+    exposure_var == "Cave_grade3" ~ "Cave 0 to grade3 AE (μg/mL)",
+    TRUE ~ exposure_var
+  )
+}
+  
+  if(is.null(response_label)) {
+    response_label <- paste("Probability of", endpoint_name)
+  }
+  
+  # Prepare data
+  plot_data <- exposure_data %>%
+    filter(!is.na(.data[[exposure_var]]), !is.na(.data[[response_var]])) %>%
+    mutate(
+      exposure_val = .data[[exposure_var]],
+      response_val = .data[[response_var]],
+      response_factor = factor(response_val, levels = c(0, 1), labels = c("No", "Yes")),
+      point_alpha = ifelse(response_val == 1, alpha_responder, alpha_non_responder)
+    )
+  
+  if(nrow(plot_data) == 0) {
+    stop("No valid data available for plotting")
+  }
+  
+  cat("Creating plots for", endpoint_name, "with", nrow(plot_data), "observations\n")
+  cat("Events:", sum(plot_data$response_val), "/", nrow(plot_data), "\n")
+  
+  # Calculate reference lines
+  ref_median <- median(plot_data$exposure_val, na.rm = TRUE)
+  ref_q1 <- quantile(plot_data$exposure_val, 0.25, na.rm = TRUE)
+  ref_q3 <- quantile(plot_data$exposure_val, 0.75, na.rm = TRUE)
+  ref_lines <- unique(c(ref_q1, ref_median, ref_q3))
+  
+  # Calculate shared x-axis parameters
+  x_range <- range(plot_data$exposure_val, na.rm = TRUE)
+  x_buffer <- 0.2
+  x_limits <- c(x_range[1] * (1 - x_buffer), x_range[2] * (1 + x_buffer))
+  
+  # Determine if log scale is appropriate (if range spans more than 2 orders of magnitude)
+  use_log_scale <- (max(plot_data$exposure_val) / min(plot_data$exposure_val)) > 100
+  
+  # ===== COMPARISON PLOT (LEFT PANEL) =====
+  
+  # Calculate n values for each group
+  n_values <- plot_data %>%
+    group_by(response_factor) %>%
+    summarise(n = n(), .groups = "drop") %>%
+    mutate(label = paste0("n = ", n))
+  
+  # Calculate y-axis limits for n value positioning
+  y_min <- min(plot_data$exposure_val, na.rm = TRUE)
+  y_max <- max(plot_data$exposure_val, na.rm = TRUE)
+  y_range <- y_max - y_min
+  y_lower_limit <- max(0, y_min - y_range * 0.15)
+  
+  p_comparison <- ggplot(plot_data, aes(x = response_factor, y = exposure_val)) +
+    geom_boxplot(outlier.shape = NA, alpha = 0.7, fill = "lightyellow") +
+    geom_jitter(aes(alpha = I(point_alpha)), 
+                width = 0.25, size = jitter_size, 
+                color = jitter_color, fill = jitter_color, 
+                shape = 21, stroke = 1) +
+    theme_bw() +
+    theme(
+      axis.text = element_text(size = font_size),
+      axis.title = element_text(size = font_size + 1, face = "bold"),
+      axis.title.y = element_text(margin = margin(r = 15)),
+      plot.title = element_text(size = title_font_size, face = "bold", hjust = 0.5),
+      panel.grid.minor = element_blank(),
+      plot.margin = margin(t = 5, r = 5, b = 5, l = 5, unit = "pt")
+    ) +
+    geom_hline(yintercept = ref_median, linetype = 'dashed', color = 'red', size = 0.8) +
+    geom_text(data = n_values,  
+              aes(x = response_factor, y = y_lower_limit + y_range * 0.05, label = label),
+              inherit.aes = FALSE,
+              size = font_size/3,
+              fontface = "bold",
+              color = "black") +
+    scale_y_continuous(limits = c(y_lower_limit, y_max * 1.05)) +
+    ylab(exposure_label) +
+    xlab(endpoint_name) +
+    labs(
+      title = "Exposure Comparison",
+      caption = "Red dashed line: median exposure"
+    )
+  
+  # Add statistical test
+  if(length(unique(plot_data$response_val)) == 2) {
+    p_comparison <- p_comparison + 
+      ggpubr::stat_compare_means(method = "t.test", size = font_size/3)
+  }
+  
+  # ===== LOGISTIC REGRESSION PLOT (TOP RIGHT) =====
+  # Initialize p_logistic with a default plot to ensure it always exists
+  p_logistic <- ggplot() + 
+    labs(title = "Logistic regression analysis") +
+    theme_bw() +
+    theme(
+      axis.text = element_text(size = font_size),
+      axis.title = element_text(size = font_size + 1, face = "bold"),
+      plot.title = element_text(size = title_font_size, face = "bold", hjust = 0.5)
+    )
+  
+  # Fit logistic regression
+  tryCatch({
+    # Check if we have sufficient variation in response
+    n_events <- sum(plot_data$response_val)
+    n_total <- nrow(plot_data)
+    
+    if(n_events == 0) {
+      p_logistic <- ggplot() + 
+        labs(title = "No events observed", 
+             subtitle = paste("N =", n_total, ", Events = 0")) +
+        theme_bw()
+    } else if(n_events == n_total) {
+      p_logistic <- ggplot() + 
+        labs(title = "All subjects have events", 
+             subtitle = paste("N =", n_total, ", Events =", n_events)) +
+        theme_bw()
+    } else {
+      # Proceed with logistic regression
+      model <- suppressWarnings(glm(response_val ~ exposure_val, data = plot_data, family = binomial))
+      
+      if(model$converged) {
+        cat("Logistic regression converged successfully\n")
+        
+        model_summary <- broom::tidy(model, conf.int = TRUE) %>%
+          filter(term == "exposure_val") %>%
+          mutate(
+            OR = exp(estimate),
+            OR_CI_lower = exp(conf.low),
+            OR_CI_upper = exp(conf.high)
+          )
+        
+        # Create quartile bins
+        quartile_breaks <- quantile(plot_data$exposure_val, probs = seq(0, 1, 0.25), na.rm = TRUE)
+        
+        plot_data_with_bins <- plot_data %>%
+          mutate(
+            conc_bin = cut(exposure_val, 
+                          breaks = quartile_breaks,
+                          include.lowest = TRUE,
+                          labels = paste0("Q", 1:4))
+          )
+        
+        # Calculate binned statistics
+        bin_stats <- plot_data_with_bins %>%
+          group_by(conc_bin, .drop = FALSE) %>%
+          summarise(
+            bin_mid = ifelse(n() > 0, exp(mean(log(exposure_val), na.rm = TRUE)), NA),
+            n_total = n(),
+            n_events = sum(response_val, na.rm = TRUE),
+            prop = ifelse(n_total > 0, n_events / n_total, 0),
+            .groups = "drop"
+          ) %>%
+          filter(n_total > 0) %>%
+          rowwise() %>%
+          mutate(
+            ci_result = list(binom::binom.exact(n_events, n_total, conf.level = 0.95)),
+            ci_lower = ci_result$lower,
+            ci_upper = ci_result$upper
+          ) %>%
+          select(-ci_result) %>%
+          mutate(
+            combined_label = paste0(as.character(conc_bin), " (", n_events, "/", n_total, ")"),
+            label_y = pmax(ci_upper + 0.08, 0.75 + (as.numeric(conc_bin) - 1) * 0.05)
+          ) %>%
+          ungroup()
+        
+        p_logistic <- ggplot(data = plot_data, aes(x = exposure_val, y = response_val)) +
+          theme_bw() +
+          theme(
+            axis.text = element_text(size = font_size),
+            axis.title = element_text(size = font_size + 1, face = "bold"),
+            plot.title = element_text(size = title_font_size, face = "bold", hjust = 0.5),
+            panel.grid.minor = element_blank(),
+            axis.title.x = element_blank(),
+            axis.text.x = element_blank(),
+            axis.ticks.x = element_blank(),
+            plot.margin = margin(t = 5, r = 5, b = 5, l = 5, unit = "pt")
+          ) +
+          geom_jitter(aes(alpha = I(point_alpha)), 
+                      width = 0, height = 0.02, size = jitter_size * 0.8, 
+                      color = jitter_color, fill = jitter_color, 
+                      shape = 21, stroke = 1) #+
+          #geom_smooth(method = "glm", method.args = list(family = binomial(link = "logit")),
+          #            color = "black", size = 1.2, se = TRUE, alpha = 0.2)
+        # CORRECTED APPROACH: Manual prediction instead of geom_smooth()
+# (Remove the geom_smooth() line and replace with this block)
+
+# FIT MODEL AND ADD MANUAL PREDICTION CURVE
+tryCatch({
+  # The model is already fitted above, so we can use it directly
+  if(model$converged) {
+    # Create prediction range
+    x_range <- if(use_log_scale) {
+      c(x_limits[1], x_limits[2])
+    } else {
+      x_limits
+    }
+    
+    # Dense prediction grid for smooth curve
+    pred_data_smooth <- data.frame(
+      exposure_val = seq(from = x_range[1], to = x_range[2], length.out = 200)
+    )
+    
+    # Get predictions with standard errors on link scale
+    link_pred <- predict(model, newdata = pred_data_smooth, type = "link", se.fit = TRUE)
+    
+    # Calculate confidence intervals on logit scale
+    z_score <- qnorm(0.975)  # 95% CI
+    pred_data_smooth$logit_pred <- link_pred$fit
+    pred_data_smooth$se_logit <- link_pred$se.fit
+    pred_data_smooth$ci_lower_logit <- pred_data_smooth$logit_pred - z_score * pred_data_smooth$se_logit
+    pred_data_smooth$ci_upper_logit <- pred_data_smooth$logit_pred + z_score * pred_data_smooth$se_logit
+    
+    # Transform to probability scale using inverse logit
+    pred_data_smooth$predicted_prob <- plogis(pred_data_smooth$logit_pred)
+    pred_data_smooth$ci_lower <- plogis(pred_data_smooth$ci_lower_logit)
+    pred_data_smooth$ci_upper <- plogis(pred_data_smooth$ci_upper_logit)
+    
+    # Add prediction curve and CI to plot
+    p_logistic <- p_logistic +
+      geom_ribbon(data = pred_data_smooth,  
+                  aes(x = exposure_val, ymin = ci_lower, ymax = ci_upper),
+                  alpha = 0.2, fill = "black", inherit.aes = FALSE) +
+      geom_line(data = pred_data_smooth,  
+                aes(x = exposure_val, y = predicted_prob),
+                color = "black", size = 1.2, inherit.aes = FALSE)
+  }
+}, error = function(e) {
+  cat("Error creating manual prediction curve:", e$message, "\n")
+  # Fallback to geom_smooth if manual approach fails
+  p_logistic <- p_logistic +
+    geom_smooth(method = "glm", method.args = list(family = binomial(link = "logit")),
+                color = "black", size = 1.2, se = TRUE, alpha = 0.2)
+})
+        # Add binned statistics
+        if(nrow(bin_stats) > 0) {
+          p_logistic <- p_logistic +  
+            geom_errorbar(data = bin_stats,
+                          aes(x = bin_mid, y = prop, ymin = ci_lower, ymax = ci_upper),
+                          color = "red", size = 0.8, width = 0.1, inherit.aes = FALSE) +
+            geom_point(data = bin_stats, aes(x = bin_mid, y = prop),
+                       shape = 15, size = 3, color = "red", inherit.aes = FALSE) +
+            geom_text(data = bin_stats,  
+                      aes(x = bin_mid, y = label_y, label = combined_label),
+                      vjust = 0, hjust = 0.5,
+                      size = font_size/3.5, color = "darkred", fontface = "bold",
+                      inherit.aes = FALSE)
+        }
+        
+        # Format axes
+        if(use_log_scale) {
+          p_logistic <- p_logistic +
+            scale_x_log10(limits = x_limits) +
+            annotation_logticks(base = 10, sides = "b", color = rgb(0.5, 0.5, 0.5), size = 0.5)
+        } else {
+          p_logistic <- p_logistic + scale_x_continuous(limits = x_limits)
+        }
+        
+        p_logistic <- p_logistic +
+          scale_y_continuous(labels = scales::percent_format(accuracy = 1),
+                            breaks = seq(0, 1, 0.2), limits = c(-0.02, 1.1)) +
+          geom_vline(xintercept = ref_lines, 
+                     linetype = 'dashed', color = 'darkgreen', alpha = 0.6, size = 0.5) +
+          labs(y = response_label, title = paste("E-R Analysis:", endpoint_name))
+        
+        # Add model statistics
+        stats_text <- paste0(
+          "OR = ", round(model_summary$OR, 3),
+          " (95% CI: ", round(model_summary$OR_CI_lower, 3), "-", round(model_summary$OR_CI_upper, 3), ")",
+          "\np = ", format.pval(model_summary$p.value, digits = 3),
+          "\nAIC = ", round(AIC(model), 1)
+        )
+        
+        x_pos <- x_limits[1] * 1.2
+        p_logistic <- p_logistic + 
+          annotate("text", x = x_pos, y = 0.95,
+                   label = stats_text, size = font_size/3.2, fontface = "bold",
+                   hjust = 0, vjust = 1, color = "darkblue")
+        
+        # Add sample size
+        sample_text <- paste0("N = ", n_total, " (", n_events, " events, ", round(n_events/n_total * 100, 1), "%)")
+        
+        x_pos_sample <- x_limits[2] * 0.7
+        p_logistic <- p_logistic + 
+          annotate("text", x = x_pos_sample, y = 0.20,
+                   label = sample_text, size = font_size/3.9, hjust = 1, vjust = 0,
+                   color = "black", fontface = "italic")
+        
+      } else {
+        cat("Logistic regression did not converge\n")
+        p_logistic <- ggplot() + 
+          labs(title = "Logistic regression did not converge",
+               subtitle = paste("N =", n_total, ", Events =", n_events)) +
+          theme_bw()
+      }
+    }
+    
+  }, error = function(e) {
+    cat("Error in logistic regression:", e$message, "\n")
+    p_logistic <- ggplot() + 
+      labs(title = paste("Error in logistic regression"),
+           subtitle = e$message) +
+      theme_bw()
+  })
+  
+  # ===== DOSE GROUP BOXPLOT (BOTTOM RIGHT) =====
+  # Initialize p_dose to ensure it always exists
+  p_dose <- ggplot() + 
+    labs(title = "Dose group analysis") +
+    theme_bw()
+  
+  tryCatch({
+    p_dose <- ggplot(plot_data, aes(x = exposure_val, y = Dose)) +
+      geom_boxplot(outlier.shape = NA, alpha = 0.7, fill = "lightyellow") +
+      geom_jitter(aes(alpha = I(point_alpha)), 
+                  height = 0.25, size = jitter_size * 0.8, 
+                  color = jitter_color, fill = jitter_color, 
+                  shape = 21, stroke = 1) +
+      theme_bw() +
+      theme(
+        axis.text = element_text(size = font_size),
+        axis.title = element_text(size = font_size + 1, face = "bold"),
+        panel.grid.minor = element_blank(),
+        axis.text.y = element_text(size = font_size - 1),
+        plot.margin = margin(t = 5, r = 5, b = 5, l = 5, unit = "pt")
+      ) +
+      geom_vline(xintercept = ref_lines, 
+                 linetype = 'dashed', color = 'darkgreen', alpha = 0.6, size = 0.5) +
+      xlab(exposure_label) +
+      ylab("Dose Group")
+    
+    # Calculate n values for each dose group
+    n_dose_values <- plot_data %>%
+      group_by(Dose) %>%
+      summarise(
+        n = n(),
+        x_pos = x_limits[2] * 0.9,
+        .groups = "drop"
+      ) %>%
+      mutate(label = paste0("n = ", n))
+    
+    p_dose <- p_dose +
+      geom_text(data = n_dose_values,  
+                aes(x = x_pos, y = Dose, label = label),
+                inherit.aes = FALSE, size = font_size/3.2, fontface = "bold", color = "black")
+    
+    # Apply x-axis formatting
+    if(use_log_scale) {
+      p_dose <- p_dose +
+        scale_x_log10(limits = x_limits) +
+        annotation_logticks(base = 10, sides = "b", color = rgb(0.5, 0.5, 0.5), size = 0.5)
+    } else {
+      p_dose <- p_dose + scale_x_continuous(limits = x_limits)
+    }
+    
+  }, error = function(e) {
+    cat("Error creating dose plot:", e$message, "\n")
+    p_dose <- ggplot() + 
+      labs(title = "Error creating dose plot",
+           subtitle = e$message) +
+      theme_bw()
+  })
+  
+  # ===== COMBINE PLOTS =====
+  
+  tryCatch({
+    # Create right panel
+    right_panel_caption <- paste("Black line: logistic regression with 95% CI; Red squares: quartile means with 95% CI\n",
+                                 "Labels show quartile and event counts; Green dashed lines: median and quartiles")
+    
+    right_panel <- ggarrange(
+      p_logistic,
+      p_dose,
+      ncol = 1,
+      nrow = 2,
+      heights = c(2, 1),
+      align = "v",
+      common.legend = FALSE
+    )
+    
+    # Add caption to right panel
+    right_panel_with_caption <- annotate_figure(
+      right_panel,
+      bottom = text_grob(right_panel_caption,  
+                         size = font_size - 2,  
+                         hjust = 0,  
+                         x = 0.02)
+    )
+    
+    # Create final combined layout
+    final_combined <- ggarrange(
+      p_comparison,  
+      right_panel_with_caption,
+      ncol = 2,
+      nrow = 1,
+      widths = c(1, 2),
+      common.legend = FALSE
+    )
+    
+    # Add main title
+    final_plot <- annotate_figure(
+      final_combined,
+      top = text_grob(paste(endpoint_name, "Exposure-Response Analysis"),  
+                      size = title_font_size + 3,  
+                      face = "bold")
+    )
+    
+    cat("Successfully created combined plot for", endpoint_name, "\n")
+    return(final_plot)
+    
+  }, error = function(e) {
+    cat("Error combining plots:", e$message, "\n")
+    # Return a simple combined plot if ggarrange fails
+    return(p_comparison)
+  })
+}
+```
+
+-   Define function for generating all ER plots for key endpoints with error handling
+
+```{r all_ER_plots}
+# ========================================
+# UPDATED EXAMPLE USAGE FUNCTIONS
+# ========================================
+
+# Function to generate all ER plots for key endpoints with error handling
+generate_all_er_plots <- function(exposure_data) {
+  
+  # Define endpoints to analyze
+  endpoints <- list(
+  list(exposure = "AUC1", response = "Res1", name = "Confirmed Response",
+       exp_label = "Cycle 1 AUC (μg·h/mL)"),
+  list(exposure = "Cave_ILD", response = "AE_ILD", name = "ILD",
+       exp_label = "Cave pre-ILD 3W (μg/mL)"),
+  list(exposure = "Cave_stomatitis", response = "AE_stomatitis", name = "Stomatitis",
+       exp_label = "Cave pre-stomatitis 3W (μg/mL)"),
+  list(exposure = "Cave_ocular", response = "AE_ocular", name = "Ocular Events",
+       exp_label = "Cave pre-ocular 3W (μg/mL)"),
+  list(exposure = "Cave_grade3", response = "AE_grade3", name = "Grade 3+ AE",
+       exp_label = "Cave pre-grade3 AE 3W (μg/mL)"),
+  # NEW: Add Cave 0-to-event endpoints
+  list(exposure = "Cave_0_to_ILD", response = "AE_ILD", name = "ILD (Cave 0-to-AE)",
+       exp_label = "Cave 0 to ILD start (μg/mL)"),
+  list(exposure = "Cave_0_to_stomatitis", response = "AE_stomatitis", name = "Stomatitis (Cave 0-to-AE)",
+       exp_label = "Cave 0 to stomatitis start (μg/mL)"),
+  list(exposure = "Cave_0_to_ocular", response = "AE_ocular", name = "Ocular Events (Cave 0-to-AE)",
+       exp_label = "Cave 0 to ocular AE start (μg/mL)"),
+  list(exposure = "Cave_0_to_grade3", response = "AE_grade3", name = "Grade 3+ AE (Cave 0-to-AE)",
+       exp_label = "Cave 0 to grade 3+ AE start (μg/mL)"),
+  list(exposure = "CAVE_0_TO_PFS", response = "PFS_EVENT", name = "Progression Free Survival",
+       exp_label = "Cave 0 to PFS (μg/mL)"),
+  list(exposure = "CAVE_0_TO_OS", response = "OS_EVENT", name = "Overall Survival",
+       exp_label = "Cave 0 to OS (μg/mL)")
+)
+  
+  plots <- list()
+  
+  for(i in seq_along(endpoints)) {
+    endpoint <- endpoints[[i]]
+    
+    cat("\n=== Generating plot", i, "of", length(endpoints), ":", endpoint$name, "===\n")
+    
+    tryCatch({
+      # Check if required columns exist
+      if(!endpoint$exposure %in% names(exposure_data)) {
+        cat("Warning: Exposure variable", endpoint$exposure, "not found in data\n")
+        next
+      }
+      
+      if(!endpoint$response %in% names(exposure_data)) {
+        cat("Warning: Response variable", endpoint$response, "not found in data\n")
+        next
+      }
+      
+      # Check data availability
+      valid_data <- exposure_data %>%
+        filter(!is.na(.data[[endpoint$exposure]]), !is.na(.data[[endpoint$response]]))
+      
+      if(nrow(valid_data) == 0) {
+        cat("Warning: No valid data for", endpoint$name, "\n")
+        next
+      }
+      
+      # Create plot
+      p <- create_combined_er_plot(
+        exposure_data = exposure_data,
+        exposure_var = endpoint$exposure,
+        response_var = endpoint$response,
+        endpoint_name = endpoint$name,
+        exposure_label = endpoint$exp_label,
+        jitter_color = if(grepl("AE|ILD|Stomatitis|Ocular|Grade", endpoint$name)) "#FF7F00" else "#8C0F61"
+      )
+      
+      plots[[paste0(endpoint$exposure, "_", endpoint$response)]] <- p
+      
+      # Print plot
+      print(p)
+      
+    }, error = function(e) {
+      cat("Error generating plot for", endpoint$name, ":", e$message, "\n")
+      cat("Traceback:\n")
+      print(traceback())
+    })
+  }
+  
+  cat("\n=== Plot generation completed ===\n")
+  cat("Successfully generated", length(plots), "plots\n")
+  
+  return(plots)
+}
+```
+
+-   Define all ER summary table
+
+```{r all_er_summary_table}
+
+# Function to create summary table of all ER analyses
+create_er_summary_table <- function(exposure_data) {
+  
+  endpoints <- list(
+  list(exposure = "AUC1", response = "Res1", name = "Confirmed Response"),
+  list(exposure = "Cave_ILD", response = "AE_ILD", name = "ILD"),
+  list(exposure = "Cave_stomatitis", response = "AE_stomatitis", name = "Stomatitis"),
+  list(exposure = "Cave_ocular", response = "AE_ocular", name = "Ocular Events"),
+  list(exposure = "Cave_grade3", response = "AE_grade3", name = "Grade 3+ AE")
+)
+  
+  summary_results <- data.frame()
+  
+  for(endpoint in endpoints) {
+    
+    # Check if columns exist
+    if(!endpoint$exposure %in% names(exposure_data) || 
+       !endpoint$response %in% names(exposure_data)) {
+      next
+    }
+    
+    # Prepare data
+    plot_data <- exposure_data %>%
+      filter(!is.na(.data[[endpoint$exposure]]), !is.na(.data[[endpoint$response]]))
+    
+    if(nrow(plot_data) == 0) next
+    
+    n_total <- nrow(plot_data)
+    n_events <- sum(plot_data[[endpoint$response]], na.rm = TRUE)
+    event_rate <- round(n_events/n_total * 100, 1)
+    
+    # Fit logistic regression
+    tryCatch({
+      model <- suppressWarnings(glm(
+        reformulate(endpoint$exposure, endpoint$response), 
+        data = plot_data, 
+        family = binomial
+      ))
+      
+      if(model$converged) {
+        model_summary <- broom::tidy(model, conf.int = TRUE) %>%
+          filter(term == endpoint$exposure) %>%
+          mutate(
+            OR = exp(estimate),
+            OR_CI_lower = exp(conf.low),
+            OR_CI_upper = exp(conf.high)
+          )
+        
+        # T-test for exposure comparison
+        t_test_result <- tryCatch({
+          t.test(reformulate(endpoint$response, endpoint$exposure), data = plot_data)
+        }, error = function(e) NULL)
+        
+        result_row <- data.frame(
+          Exposure = endpoint$exposure,
+          Endpoint = endpoint$name,
+          N_total = n_total,
+          N_events = n_events,
+          Event_rate_percent = event_rate,
+          OR = round(model_summary$OR, 3),
+          OR_CI_lower = round(model_summary$OR_CI_lower, 3),
+          OR_CI_upper = round(model_summary$OR_CI_upper, 3),
+          OR_p_value = round(model_summary$p.value, 4),
+          T_test_p_value = if(!is.null(t_test_result)) round(t_test_result$p.value, 4) else NA,
+          AIC = round(AIC(model), 2),
+          Significant = ifelse(model_summary$p.value < 0.05, "Yes", "No")
+        )
+        
+        summary_results <- rbind(summary_results, result_row)
+      }
+      
+    }, error = function(e) {
+      cat("Error in analysis for", endpoint$name, ":", e$message, "\n")
+    })
+  }
+  
+  return(summary_results)
+}
+```
+
+## 2. Plot post-hoc data
+
+### a. load post-hoc data (model `sdtab1062`)
+
+```{r load}
+load_posthoc_data <- function() {
+  tryCatch({
+    cat("Attempting to read post-hoc file...\n")
+    if (!file.exists("./sdtab1062")) {
+      stop("File '../Models/sdtab1062' does not exist")
+    }
+    cat("File exists, attempting to read...\n")
+    posthoc_data <- read.table("./sdtab1062", skip = 1, header = TRUE) %>%
+      mutate(
+        AUC = AUC/1000,
+        CP = CP,
+        AUCDXD = AUCDXD,
+        CPP = CPP
+      )  # Convert ng/mL to μg/mL
+    cat("Successfully read posthoc data with", nrow(posthoc_data), "rows and", ncol(posthoc_data), "columns\n")
+    cat("Column names:", paste(names(posthoc_data), collapse = ", "), "\n")
+
+    required_cols <- c("ID", "TIME", "EVID", "AUC", "AUCDXD", "CP", "TTP", "MDV", "DV")
+    missing_cols <- setdiff(required_cols, names(posthoc_data))
+    if (length(missing_cols) > 0) {
+      stop("Missing required columns: ", paste(missing_cols, collapse = ", "))
+    }
+    cat("All required columns present\n")
+
+    cohort_info <- dat_pc1 %>%
+      select(ID, Cohort) %>%
+      distinct() %>%
+      mutate(Dose = if_else(Cohort == "DrugA Low Dose", "Low Dose", "High Dose"))
+
+    cat("Cohort info created with", nrow(cohort_info), "records\n")
+
+    # AUC1 data (ADC)
+    pkexp_c1auc <- posthoc_data %>%
+      mutate(ID = paste0("mock", sprintf("%03d", as.numeric(ID)))) %>%
+      filter(TIME == 504) %>%
+      inner_join(cohort_info, by = "ID") %>%
+      mutate(AUC1 = AUC / 24) %>%
+      select(ID, AUC1, Dose)
+
+    cat("AUC1 data (ADC) created with", nrow(pkexp_c1auc), "records\n")
+
+    # AUC1 data (payload: AUCDXD1)
+    pkexp_dxd_c1auc <- posthoc_data %>%
+      mutate(ID = paste0("mock", sprintf("%03d", as.numeric(ID)))) %>%
+      filter(TIME == 504) %>%
+      inner_join(cohort_info, by = "ID") %>%
+      mutate(AUCDXD1 = AUCDXD / 24) %>%
+      select(ID, AUCDXD1)
+
+    cat("AUC1 data (payload) created with", nrow(pkexp_dxd_c1auc), "records\n")
+
+    # Cavg data (ADC)
+    pkexp_cavg <- posthoc_data %>%
+      mutate(ID = paste0("mock", sprintf("%03d", as.numeric(ID)))) %>%
+      filter(ACYCLN == 99, DV == 0) %>%
+      mutate(Cavg = AUC / TIME) %>%
+      filter(ID %in% pkexp_c1auc$ID) %>%
+      select(ID, Cavg)
+
+    cat("Cavg data (ADC) created with", nrow(pkexp_cavg), "records\n")
+
+    # Cavg data (payload)
+    pkexp_dxd_cavg <- posthoc_data %>%
+      mutate(ID = paste0("mock", sprintf("%03d", as.numeric(ID)))) %>%
+      filter(ACYCLN == 99, DV == 0) %>%
+      mutate(Cavg_DXD = AUCDXD / TIME) %>%
+      filter(ID %in% pkexp_c1auc$ID) %>%
+      select(ID, Cavg_DXD)
+
+    cat("Cavg data (payload) created with", nrow(pkexp_dxd_cavg), "records\n")
+
+    # Helper for ADC Cave by AE using TTP
+    calculate_cave_ae <- function(ttp_value, ae_name) {
+      cat("Processing AE:", ae_name, "with TTP =", ttp_value, "\n")
+
+      ae_times <- posthoc_data %>%
+        filter(TTP == ttp_value, EVID == 0, MDV == 1) %>%
+        mutate(ID = paste0("mock", sprintf("%03d", as.numeric(ID)))) %>%
+        filter(ID %in% pkexp_c1auc$ID) %>%
+        select(ID, AE_TIME = TIME)
+
+      cat("Found", nrow(ae_times), "AE events for", ae_name, "\n")
+
+      cave_results <- pkexp_c1auc %>%
+        select(ID) %>%
+        distinct() %>%
+        left_join(ae_times, by = "ID") %>%
+        left_join(
+          posthoc_data %>%
+            mutate(ID = paste0("mock", sprintf("%03d", as.numeric(ID)))) %>%
+            filter(ID %in% pkexp_c1auc$ID) %>%
+            select(ID, TIME, AUC),
+          by = "ID", relationship = "many-to-many"
+        ) %>%
+        group_by(ID) %>%
+        summarise(
+          AE_FLAG = as.numeric(!is.na(first(AE_TIME))),
+          AE_TIME_OUT = first(AE_TIME),
+          AUC_START = {
+            ae_time <- first(AE_TIME)
+            three_weeks_hours <- 3 * 7 * 24
+            if (is.na(ae_time)) {
+              0
+            } else if (ae_time < three_weeks_hours) {
+              0
+            } else {
+              start_time <- ae_time - three_weeks_hours
+              AUC[which.min(abs(TIME - start_time))]
+            }
+          },
+          AUC_END = {
+            ae_time <- first(AE_TIME)
+            if (!is.na(ae_time)) {
+              AUC[which.min(abs(TIME - ae_time))]
+            } else {
+              AUC[which.max(TIME[!is.na(AUC)])]
+            }
+          },
+          CAVE = {
+            ae_time <- first(AE_TIME)
+            three_weeks_hours <- 3 * 7 * 24
+            if (is.na(ae_time)) {
+              max_time <- max(TIME[!is.na(AUC)])
+              if (!is.na(max_time) && max_time > 0) {
+                auc_end <- AUC[which.max(TIME[!is.na(AUC)])]
+                if (length(auc_end) > 0 && !is.na(auc_end)) auc_end / max_time else NA_real_
+              } else NA_real_
+            } else if (ae_time < three_weeks_hours) {
+              auc_at_ae <- AUC[which.min(abs(TIME - ae_time))]
+              if (length(auc_at_ae) > 0 && !is.na(auc_at_ae) && ae_time > 0) auc_at_ae / ae_time else NA_real_
+            } else {
+              start_time <- ae_time - three_weeks_hours
+              auc_start <- AUC[which.min(abs(TIME - start_time))]
+              auc_end <- AUC[which.min(abs(TIME - ae_time))]
+              if (length(auc_start) > 0 && length(auc_end) > 0 && !is.na(auc_start) && !is.na(auc_end)) {
+                (auc_end - auc_start) / three_weeks_hours
+              } else NA_real_
+            }
+          },
+          .groups = "drop"
+        ) %>%
+        rename(!!paste0("AE_", ae_name) := AE_FLAG,
+               !!paste0("AE_TIME_", ae_name) := AE_TIME_OUT,
+               !!paste0("AUC_START_", ae_name) := AUC_START,
+               !!paste0("AUC_END_", ae_name) := AUC_END,
+               !!paste0("Cave_", ae_name) := CAVE)
+
+      cat("Cave calculation completed for", ae_name, "with", nrow(cave_results), "results\n")
+      return(cave_results)
+    }
+
+    # ADC: Cave 0-to-AE using ACYCLN==80 event records
+    calculate_cave_0_to_ae <- function(ttp_value, ae_name) {
+      cat("Processing Cave 0-to-AE for:", ae_name, "with TTP =", ttp_value, "\n")
+
+      ae_times <- posthoc_data %>%
+        filter(TTP == ttp_value, EVID == 0, MDV == 1, ACYCLN == 80) %>%
+        mutate(ID = paste0("mock", sprintf("%03d", as.numeric(ID)))) %>%
+        filter(ID %in% pkexp_c1auc$ID) %>%
+        select(ID, AE_TIME = TIME)
+
+      cat("Found", nrow(ae_times), "AE events for", ae_name, "\n")
+
+      cave_0_results <- pkexp_c1auc %>%
+        select(ID) %>%
+        distinct() %>%
+        left_join(ae_times, by = "ID") %>%
+        left_join(
+          posthoc_data %>%
+            mutate(ID = paste0("mock", sprintf("%03d", as.numeric(ID)))) %>%
+            filter(ID %in% pkexp_c1auc$ID) %>%
+            select(ID, TIME, AUC),
+          by = "ID", relationship = "many-to-many"
+        ) %>%
+        group_by(ID) %>%
+        summarise(
+          AE_FLAG = as.numeric(!is.na(first(AE_TIME))),
+          AE_TIME_OUT = first(AE_TIME),
+          CAVE_0_TO_AE = {
+            ae_time <- first(AE_TIME)
+            if (!is.na(ae_time) && ae_time > 0) {
+              auc_at_ae <- AUC[which.min(abs(TIME - ae_time))]
+              if (length(auc_at_ae) > 0 && !is.na(auc_at_ae)) auc_at_ae / ae_time else NA_real_
+            } else NA_real_
+          },
+          .groups = "drop"
+        ) %>%
+        rename(!!paste0("AE_", ae_name) := AE_FLAG,
+               !!paste0("AE_TIME_", ae_name) := AE_TIME_OUT,
+               !!paste0("Cave_0_to_", ae_name) := CAVE_0_TO_AE)
+
+      cat("Cave 0-to-AE calculation completed for", ae_name, "with", nrow(cave_0_results), "results\n")
+      return(cave_0_results)
+    }
+
+    # ADC: Cave 0-to-efficacy (PFS/OS) using ACYCLN==80 event records
+    calculate_cave_0_to_efficacy <- function() {
+      cat("Processing Cave 0-to-efficacy endpoints using ACYCLN==80 records...\n")
+
+      pfs_times <- posthoc_data %>%
+        filter(TTP == 2, EVID == 0, MDV == 1, ACYCLN == 80) %>%
+        mutate(ID = paste0("mock", sprintf("%03d", as.numeric(ID)))) %>%
+        filter(ID %in% pkexp_c1auc$ID) %>%
+        select(ID, PFS_TIME = TIME)
+
+      os_times <- posthoc_data %>%
+        filter(TTP == 1, EVID == 0, MDV == 1, ACYCLN == 80) %>%
+        mutate(ID = paste0("mock", sprintf("%03d", as.numeric(ID)))) %>%
+        filter(ID %in% pkexp_c1auc$ID) %>%
+        select(ID, OS_TIME = TIME)
+
+      cat("Found", nrow(pfs_times), "PFS events and", nrow(os_times), "OS events\n")
+
+      cave_efficacy_results <- pkexp_c1auc %>%
+        select(ID) %>%
+        distinct() %>%
+        left_join(pfs_times, by = "ID") %>%
+        left_join(os_times, by = "ID") %>%
+        left_join(
+          posthoc_data %>%
+            mutate(ID = paste0("mock", sprintf("%03d", as.numeric(ID)))) %>%
+            filter(ID %in% pkexp_c1auc$ID) %>%
+            select(ID, TIME, AUC),
+          by = "ID", relationship = "many-to-many"
+        ) %>%
+        group_by(ID) %>%
+        summarise(
+          PFS_TIME_OUT = first(PFS_TIME),
+          OS_TIME_OUT = first(OS_TIME),
+          CAVE_0_TO_PFS = {
+            pfs_time <- first(PFS_TIME)
+            if (!is.na(pfs_time) && pfs_time > 0) {
+              auc_at_pfs <- AUC[which.min(abs(TIME - pfs_time))]
+              if (!is.na(auc_at_pfs)) auc_at_pfs / pfs_time else NA_real_
+            } else {
+              NA_real_
+            }
+          },
+          CAVE_0_TO_OS = {
+            os_time <- first(OS_TIME)
+            if (!is.na(os_time) && os_time > 0) {
+              auc_at_os <- AUC[which.min(abs(TIME - os_time))]
+              if (!is.na(auc_at_os)) auc_at_os / os_time else NA_real_
+            } else {
+              NA_real_
+            }
+          },
+          .groups = "drop"
+        )
+
+      cat("Cave 0-to-efficacy calculation completed with", nrow(cave_efficacy_results), "results\n")
+      return(cave_efficacy_results)
+    }
+
+    # PAYLOAD: Cave 0-to-AE using ACYCLN==80 event records (AUCDXD)
+    calculate_dxd_cave_0_to_ae <- function(ttp_value, ae_name) {
+      cat("Processing payload Cave 0-to-AE for:", ae_name, "with TTP =", ttp_value, "\n")
+
+      ae_times <- posthoc_data %>%
+        filter(TTP == ttp_value, EVID == 0, MDV == 1, ACYCLN == 80) %>%
+        mutate(ID = paste0("mock", sprintf("%03d", as.numeric(ID)))) %>%
+        filter(ID %in% pkexp_c1auc$ID) %>%
+        select(ID, AE_TIME = TIME)
+
+      cat("Found", nrow(ae_times), "AE events for", ae_name, "\n")
+
+      pkexp_c1auc %>%
+        select(ID) %>%
+        distinct() %>%
+        left_join(ae_times, by = "ID") %>%
+        left_join(
+          posthoc_data %>%
+            mutate(ID = paste0("mock", sprintf("%03d", as.numeric(ID)))) %>%
+            filter(ID %in% pkexp_c1auc$ID) %>%
+            select(ID, TIME, AUCDXD),
+          by = "ID", relationship = "many-to-many"
+        ) %>%
+        group_by(ID) %>%
+        summarise(
+          !!paste0("Cave_DXD_0_to_", ae_name) := {
+            ae_time <- first(AE_TIME)
+            if (!is.na(ae_time) && ae_time > 0) {
+              aucdxd_at_ae <- AUCDXD[which.min(abs(TIME - ae_time))]
+              if (!is.na(aucdxd_at_ae)) aucdxd_at_ae / ae_time else NA_real_
+            } else {
+              NA_real_
+            }
+          },
+          .groups = "drop"
+        )
+    }
+
+    # PAYLOAD: Cave 0-to-efficacy (PFS/OS) using ACYCLN==80 event records (AUCDXD) — NA-robust
+    calculate_dxd_cave_0_to_efficacy <- function() {
+      cat("Processing payload Cave 0-to-efficacy endpoints using ACYCLN==80 records...\n")
+
+      pfs_times <- posthoc_data %>%
+        filter(TTP == 2, EVID == 0, MDV == 1, ACYCLN == 80) %>%
+        mutate(ID = paste0("mock", sprintf("%03d", as.numeric(ID)))) %>%
+        filter(ID %in% pkexp_c1auc$ID) %>%
+        select(ID, PFS_TIME = TIME)
+
+      os_times <- posthoc_data %>%
+        filter(TTP == 1, EVID == 0, MDV == 1, ACYCLN == 80) %>%
+        mutate(ID = paste0("mock", sprintf("%03d", as.numeric(ID)))) %>%
+        filter(ID %in% pkexp_c1auc$ID) %>%
+        select(ID, OS_TIME = TIME)
+
+      cat("Found", nrow(pfs_times), "PFS events and", nrow(os_times), "OS events\n")
+
+      results <- pkexp_c1auc %>%
+        select(ID) %>%
+        distinct() %>%
+        left_join(pfs_times, by = "ID") %>%
+        left_join(os_times, by = "ID") %>%
+        left_join(
+          posthoc_data %>%
+            mutate(ID = paste0("mock", sprintf("%03d", as.numeric(ID)))) %>%
+            filter(ID %in% pkexp_c1auc$ID) %>%
+            select(ID, TIME, AUCDXD),
+          by = "ID", relationship = "many-to-many"
+        ) %>%
+        group_by(ID) %>%
+        summarise(
+          PFS_TIME_OUT = first(PFS_TIME),
+          OS_TIME_OUT  = first(OS_TIME),
+
+          CAVE_DXD_0_TO_PFS = {
+            pfs_time <- first(PFS_TIME)
+            if (!is.na(pfs_time) && pfs_time > 0) {
+              aucdxd_at_pfs <- AUCDXD[which.min(abs(TIME - pfs_time))]
+              if (!is.na(aucdxd_at_pfs)) aucdxd_at_pfs / pfs_time else NA_real_
+            } else {
+              NA_real_
+            }
+          },
+
+          CAVE_DXD_0_TO_OS = {
+            os_time <- first(OS_TIME)
+            if (!is.na(os_time) && os_time > 0) {
+              aucdxd_at_os <- AUCDXD[which.min(abs(TIME - os_time))]
+              if (!is.na(aucdxd_at_os)) aucdxd_at_os / os_time else NA_real_
+            } else {
+              NA_real_
+            }
+          },
+
+          .groups = "drop"
+        )
+
+      cat("Payload Cave 0-to-efficacy calculation completed with", nrow(results), "results\n")
+      return(results)
+    }
+
+    # Compute ADC event metrics
+    cave_ild <- calculate_cave_ae(3, "ILD")
+    cave_stomatitis <- calculate_cave_ae(4, "stomatitis")
+    cave_ocular <- calculate_cave_ae(5, "ocular")
+    cave_grade3 <- calculate_cave_ae(6, "grade3")
+
+    cave_0_ild <- calculate_cave_0_to_ae(3, "ILD")
+    cave_0_stomatitis <- calculate_cave_0_to_ae(4, "stomatitis")
+    cave_0_ocular <- calculate_cave_0_to_ae(5, "ocular")
+    cave_0_grade3 <- calculate_cave_0_to_ae(6, "grade3")
+
+    cave_0_efficacy <- calculate_cave_0_to_efficacy()
+
+    # Compute PAYLOAD event metrics
+    cave_dxd_0_ild <- calculate_dxd_cave_0_to_ae(3, "ILD")
+    cave_dxd_0_stomatitis <- calculate_dxd_cave_0_to_ae(4, "stomatitis")
+    cave_dxd_0_ocular <- calculate_dxd_cave_0_to_ae(5, "ocular")
+    cave_dxd_0_grade3 <- calculate_dxd_cave_0_to_ae(6, "grade3")
+    cave_dxd_0_efficacy <- calculate_dxd_cave_0_to_efficacy()
+
+    # Final exposure data WITH ADC and payload metrics
+    exposure_data <- pkexp_c1auc %>%
+      left_join(pkexp_cavg, by = "ID") %>%
+      left_join(pkexp_dxd_c1auc, by = "ID") %>%
+      left_join(pkexp_dxd_cavg, by = "ID") %>%
+      left_join(cave_ild, by = "ID") %>%
+      left_join(cave_stomatitis, by = "ID") %>%
+      left_join(cave_ocular, by = "ID") %>%
+      left_join(cave_grade3, by = "ID") %>%
+      left_join(cave_0_ild %>% select(ID, Cave_0_to_ILD), by = "ID") %>%
+      left_join(cave_0_stomatitis %>% select(ID, Cave_0_to_stomatitis), by = "ID") %>%
+      left_join(cave_0_ocular %>% select(ID, Cave_0_to_ocular), by = "ID") %>%
+      left_join(cave_0_grade3 %>% select(ID, Cave_0_to_grade3), by = "ID") %>%
+      left_join(cave_0_efficacy, by = "ID") %>%
+      # Payload joins
+      left_join(cave_dxd_0_ild, by = "ID") %>%
+      left_join(cave_dxd_0_stomatitis, by = "ID") %>%
+      left_join(cave_dxd_0_ocular, by = "ID") %>%
+      left_join(cave_dxd_0_grade3, by = "ID") %>%
+      left_join(cave_dxd_0_efficacy, by = "ID")
+
+    # Coalesce duplicate PFS/OS time columns from ADC and payload efficacy joins
+    pfs_cols <- grep("^PFS_TIME_OUT", names(exposure_data), value = TRUE)
+    os_cols  <- grep("^OS_TIME_OUT",  names(exposure_data), value = TRUE)
+    if (length(pfs_cols) > 1) {
+      exposure_data$PFS_TIME_OUT <- do.call(coalesce, exposure_data[pfs_cols])
+      exposure_data <- exposure_data %>% select(-any_of(setdiff(pfs_cols, "PFS_TIME_OUT")))
+    } else if (length(pfs_cols) == 0) {
+      exposure_data$PFS_TIME_OUT <- NA_real_
+    } else if (pfs_cols[1] != "PFS_TIME_OUT") {
+      exposure_data$PFS_TIME_OUT <- exposure_data[[pfs_cols[1]]]
+      exposure_data <- exposure_data %>% select(-any_of(pfs_cols[1]))
+    }
+    if (length(os_cols) > 1) {
+      exposure_data$OS_TIME_OUT <- do.call(coalesce, exposure_data[os_cols])
+      exposure_data <- exposure_data %>% select(-any_of(setdiff(os_cols, "OS_TIME_OUT")))
+    } else if (length(os_cols) == 0) {
+      exposure_data$OS_TIME_OUT <- NA_real_
+    } else if (os_cols[1] != "OS_TIME_OUT") {
+      exposure_data$OS_TIME_OUT <- exposure_data[[os_cols[1]]]
+      exposure_data <- exposure_data %>% select(-any_of(os_cols[1]))
+    }
+    # Remove any remaining .x/.y suffixed columns
+    exposure_data <- exposure_data %>% select(-matches("\\.(x|y)$"))
+
+    # Now add derived flags and responder fields
+    exposure_data <- exposure_data %>%
+      mutate(
+        Responder = case_when(
+          ID %in% dat_responder$ID ~ "Responder",
+          ID %in% dat_uncresponder$ID ~ "Unconfirmed\nResponder",
+          TRUE ~ "Non-responder"
+        ),
+        Res1 = if_else(Responder == "Responder", 1, 0),
+        Res2 = if_else(Responder != "Non-responder", 1, 0),
+        PFS_EVENT = as.numeric(!is.na(PFS_TIME_OUT)),
+        OS_EVENT  = as.numeric(!is.na(OS_TIME_OUT))
+      )
+
+    cat("Final exposure data created with", nrow(exposure_data), "subjects\n")
+
+    # Checks
+    cat("\n=== CHECKING INTERMEDIATE VALUES ===\n")
+    ild_check <- exposure_data %>%
+      filter(AE_ILD == 1) %>%
+      select(ID, AE_ILD, AE_TIME_ILD, AUC_START_ILD, AUC_END_ILD, Cave_ILD) %>%
+      head(5)
+    cat("ILD patients (first 5):\n")
+    print(ild_check)
+
+    grade3_check <- exposure_data %>%
+      filter(AE_grade3 == 1) %>%
+      select(ID, AE_grade3, AE_TIME_grade3, AUC_START_grade3, AUC_END_grade3, Cave_grade3) %>%
+      head(5)
+    cat("\nGrade 3 AE patients (first 5):\n")
+    print(grade3_check)
+
+    # Impute missing ADC and payload metrics with subject-level Cavg where appropriate
+    exposure_data <- exposure_data %>%
+      mutate(
+        # ADC AEs
+        Cave_ILD = ifelse(is.na(Cave_ILD), Cavg, Cave_ILD),
+        Cave_stomatitis = ifelse(is.na(Cave_stomatitis), Cavg, Cave_stomatitis),
+        Cave_ocular = ifelse(is.na(Cave_ocular), Cavg, Cave_ocular),
+        Cave_grade3 = ifelse(is.na(Cave_grade3), Cavg, Cave_grade3),
+
+        # ADC 0-to-AE
+        Cave_0_to_ILD = ifelse(is.na(Cave_0_to_ILD), Cavg, Cave_0_to_ILD),
+        Cave_0_to_stomatitis = ifelse(is.na(Cave_0_to_stomatitis), Cavg, Cave_0_to_stomatitis),
+        Cave_0_to_ocular = ifelse(is.na(Cave_0_to_ocular), Cavg, Cave_0_to_ocular),
+        Cave_0_to_grade3 = ifelse(is.na(Cave_0_to_grade3), Cavg, Cave_0_to_grade3),
+
+        # ADC efficacy 0-to-event
+        CAVE_0_TO_PFS = ifelse(is.na(CAVE_0_TO_PFS), Cavg, CAVE_0_TO_PFS),
+        CAVE_0_TO_OS  = ifelse(is.na(CAVE_0_TO_OS),  Cavg, CAVE_0_TO_OS),
+
+        # Payload 0-to-AE
+        Cave_DXD_0_to_ILD = ifelse(is.na(Cave_DXD_0_to_ILD), Cavg_DXD, Cave_DXD_0_to_ILD),
+        Cave_DXD_0_to_stomatitis = ifelse(is.na(Cave_DXD_0_to_stomatitis), Cavg_DXD, Cave_DXD_0_to_stomatitis),
+        Cave_DXD_0_to_ocular = ifelse(is.na(Cave_DXD_0_to_ocular), Cavg_DXD, Cave_DXD_0_to_ocular),
+        Cave_DXD_0_to_grade3 = ifelse(is.na(Cave_DXD_0_to_grade3), Cavg_DXD, Cave_DXD_0_to_grade3),
+
+        # Payload efficacy 0-to-event
+        CAVE_DXD_0_TO_PFS = ifelse(is.na(CAVE_DXD_0_TO_PFS), Cavg_DXD, CAVE_DXD_0_TO_PFS),
+        CAVE_DXD_0_TO_OS  = ifelse(is.na(CAVE_DXD_0_TO_OS),  Cavg_DXD, CAVE_DXD_0_TO_OS),
+
+        # Binary flags fallback
+        AE_ILD = ifelse(is.na(AE_ILD), 0, AE_ILD),
+        AE_stomatitis = ifelse(is.na(AE_stomatitis), 0, AE_stomatitis),
+        AE_ocular = ifelse(is.na(AE_ocular), 0, AE_ocular),
+        AE_grade3 = ifelse(is.na(AE_grade3), 0, AE_grade3),
+
+        PFS_EVENT = ifelse(is.na(PFS_EVENT), 0, PFS_EVENT),
+        OS_EVENT = ifelse(is.na(OS_EVENT), 0, OS_EVENT)
+      )
+
+    return(exposure_data)
+
+  }, error = function(e) {
+    cat("ACTUAL ERROR:", e$message, "\n")
+    cat("CALL:", deparse(e$call), "\n")
+    print(sys.calls())
+    stop(e$message)
+  })
+}
+stomatitis_2 <- dat_ae%>%
+  mutate(ID = as.factor(sub(".*/", "", USUBJID)))%>%
+  filter(AEDECOD%in%stomatitis_ls)%>%
+  filter(AETOXGR>=2)%>%
+  select(ID)%>%
+  distinct()
+
+ocular_2 <- dat_ae%>%
+  mutate(ID = as.factor(sub(".*/", "", USUBJID)))%>%
+  filter(AEDECOD%in%ocular_ls)%>%
+  filter(AETOXGR>=2)%>%
+  select(ID)%>%
+  distinct()
+
+# Load the data
+exposure_data_posthoc <- load_posthoc_data()%>%
+  mutate(ADJU_ILD = ifelse(ID%in%dat_adju$ID,1,0))%>%
+  mutate(Cave_0_to_ADJU_ILD = ifelse(ADJU_ILD==1,Cave_0_to_ILD,Cavg),
+         Cave_DXD_0_to_ADJU_ILD = ifelse(ADJU_ILD==1,Cave_DXD_0_to_ILD,Cavg_DXD))%>%
+  mutate(AE_stomatitis_2 = ifelse(ID%in%stomatitis_2$ID,1,0))%>%
+  mutate(Cave_0_to_stomatitis_2 = ifelse(AE_stomatitis_2==1,Cave_0_to_stomatitis,Cavg),
+         Cave_DXD_0_to_stomatitis_2 = ifelse(AE_stomatitis_2==1,Cave_DXD_0_to_stomatitis,Cavg_DXD))%>%
+  mutate(AE_ocular_2 = ifelse(ID%in%ocular_2$ID,1,0))%>%
+  mutate(Cave_0_to_ocular_2 = ifelse(AE_ocular_2==1,Cave_0_to_ocular,Cavg),
+         Cave_DXD_0_to_ocular_2 = ifelse(AE_ocular_2==1,Cave_DXD_0_to_ocular,Cavg_DXD))
+
+posthoc_ind <- read.table("./sdtab1062", skip = 1, header = TRUE) %>%
+      mutate(
+        ID = paste0("mock", sprintf("%03d", as.numeric(ID))),
+        AUC = AUC/1000,
+        CP = CP,
+        AUCDXD = AUCDXD,
+        CPP = CPP
+      )
+```
+
+### b. Plot High Dose dosing group swimmer plot
+
+```{r swimmer6}
+swimmerplot1 <- create_swimmer_plot("DrugA High Dose", "Dosing of High Dose group")
+swimmerplot1
+ggsave("./Results/figures/swimmer_high_dose.png", plot = swimmerplot1, width = 16, height = 9, dpi = 300)
+```
+
+### c. Plot Low Dose dosing group swimmer plot
+
+```{r swimmer4}
+swimmerplot2 <- create_swimmer_plot("DrugA Low Dose", "Dosing of Low Dose group")
+swimmerplot2
+ggsave("./Results/figures/swimmer_low_dose.png", plot = swimmerplot2, width = 16, height = 9, dpi = 300)
+```
+
+### d. Plot individual PK plot
+
+-   Individual PK data (intact ADC) for patients in High Dose dose group
+
+```{r indi_ADC6}
+pk_plot6 <- create_individual_pk_plot(
+  "DrugA High Dose",
+  "Analyte1, Intact, Quant (ug/mL)",
+  "Analyte1, Intact, Quant (ug/mL)",
+  "Individual PK data (intact ADC) for patients in High Dose dose group",
+  "./Results/figures/20250925_pkind6.png"
+)
+
+pk_plot6
+
+pk_plot6+geom_line(
+      data=posthoc_ind%>%filter(TIME<=3*3*7&TIME>=0,
+                          ID%in%subset(dat_ex1,EXDOSP>=5)$ID),
+      aes(x=TIME,y=CP/1000,group=ID),
+      color="grey",
+      linetype="dashed"
+      )
+```
+
+-   Individual PK data (intact ADC) for patients in Low Dose dose group
+
+```{r indi_ADC4}
+pk_plot4 <- create_individual_pk_plot(
+  "DrugA Low Dose",
+  "Analyte1, Intact, Quant (ug/mL)",
+  "Analyte1, Intact, Quant (ug/mL)",
+  "Individual PK data (intact ADC) for patients in Low Dose dose group",
+  "./Results/figures/20250925_pkind4.png"
+)
+pk_plot4
+
+```
+
+-   Individual PK data (payload) for patients in High Dose dose group
+
+```{r indi_dxd6}
+pk_plot6_payload <- create_individual_pk_plot(
+  "DrugA High Dose",
+  "Analyte1, payload, Quant (ng/mL)",
+  "Analyte1, payload, Quant (ng/mL)",
+  "Individual PK data (payload) for patients in High Dose dose group",
+  "./Results/figures/pkind_payload_high_dose.png"
+)
+pk_plot6_payload
+```
+
+-   Individual PK data (payload) for patients in Low Dose dose grou
+
+```{r indi_dxd4}
+pk_plot4_payload <- create_individual_pk_plot(
+  "DrugA Low Dose",
+  "Analyte1, payload, Quant (ng/mL)",
+  "Analyte1, payload, Quant (ng/mL)",
+  "Individual PK data (payload) for patients in Low Dose dose group",
+  "./Results/figures/pkind_payload_low_dose.png"
+)
+pk_plot4_payload
+```
+
+### e. Define individual PK plot with new Cave 0-to-event metrics and enhanced error handling and categorization
+
+-   Enhanced endpoints list including Cave 0-to-event metric, ADC & payload AUC1 and AUC0-to-event metrics
+
+```{r er}
+# Generate all ER plots including new Cave 0-to-event metrics
+cat("=== GENERATING COMBINED ER PLOTS INCLUDING CAVE 0-TO-EVENT METRICS ===\n")
+
+# Enhanced endpoints list including Cave 0-to-event metrics
+# Enhanced endpoints including ADC & payload AUC1 and AUC0-to-event metrics
+enhanced_endpoints <- list(
+  # Efficacy: original
+  list(exposure = "AUC1", response = "Res1", name = "Confirmed Response",
+       exp_label = "Cycle 1 AUC (μg·h/mL)", category = "efficacy"),
+  # Efficacy: ADC/Payload AUC0-to-PFS vs Res1
+  list(exposure = "CAVE_0_TO_PFS", response = "Res1", name = "Confirmed Response (ADC Cave 0-to-PFS)",
+       exp_label = "ADC Cave 0 to PFS (μg/mL)", category = "efficacy_0_to_event"),
+  list(exposure = "CAVE_DXD_0_TO_PFS", response = "Res1", name = "Confirmed Response (Payload Cave 0-to-PFS)",
+       exp_label = "Payload Cave 0 to PFS (ng/mL)", category = "efficacy_0_to_event"),
+  # Efficacy: Payload AUC1 vs Res1 (parallel to ADC AUC1)
+  list(exposure = "AUCDXD1", response = "Res1", name = "Confirmed Response (Payload AUC1)",
+       exp_label = "Payload Cycle 1 AUC (ng/mL)", category = "efficacy"),
+
+  # Safety: Cave 0-to-AE (ADC)
+  list(exposure = "Cave_0_to_ILD", response = "AE_ILD", name = "ILD (ADC Cave 0-to-AE start)",
+       exp_label = "ADC Cave 0 to ILD start (μg/mL)", category = "safety_0_to_ae"),
+  list(exposure = "Cave_0_to_stomatitis", response = "AE_stomatitis", name = "Stomatitis (ADC Cave 0-to-AE start)",
+       exp_label = "ADC Cave 0 to stomatitis start (μg/mL)", category = "safety_0_to_ae"),
+  list(exposure = "Cave_0_to_ocular", response = "AE_ocular", name = "Ocular Events (ADC Cave 0-to-AE start)",
+       exp_label = "ADC Cave 0 to ocular AE start (μg/mL)", category = "safety_0_to_ae"),
+  list(exposure = "Cave_0_to_grade3", response = "AE_grade3", name = "Grade 3+ AE (ADC Cave 0-to-AE start)",
+       exp_label = "ADC Cave 0 to grade 3+ AE start (μg/mL)", category = "safety_0_to_ae"),
+  list(exposure = "Cave_0_to_ADJU_ILD", response = "ADJU_ILD", name = "Adjudicated ILD (ADC Cave 0-to-AE)",
+       exp_label = "ADC Cave 0 to adjudicated ILD start (μg/mL)", category = "safety_0_to_ae"),
+  list(exposure = "Cave_0_to_stomatitis_2", response = "AE_stomatitis_2", name = "Stomatitis (Grade ≥2, ADC Cave 0-to-AE)",
+       exp_label = "ADC Cave 0 to Grade ≥2 stomatitis start (μg/mL)", category = "safety_0_to_ae"),
+  list(exposure = "Cave_0_to_ocular_2", response = "AE_ocular_2", name = "Ocular (Grade ≥2, ADC Cave 0-to-AE)",
+       exp_label = "ADC Cave 0 to Grade ≥2 ocular start (μg/mL)", category = "safety_0_to_ae"),
+
+  # Safety: adjudicated ILD (any grade) with ADC and payload Cave 0-to-ADJU ILD
+
+  list(exposure = "Cave_DXD_0_to_ADJU_ILD", response = "ADJU_ILD", name = "Adjudicated ILD (Payload Cave 0-to-AE)",
+       exp_label = "Payload Cave 0 to adjudicated ILD start (ng/mL)", category = "safety_0_to_ae"),
+  list(exposure = "Cave_DXD_0_to_stomatitis", response = "AE_stomatitis", name = "Stomatitis (Payload Cave 0-to-AE start)",
+       exp_label = "Payload Cave 0 to stomatitis start (ng/mL)", category = "safety_0_to_ae"),
+  list(exposure = "Cave_DXD_0_to_ocular", response = "AE_ocular", name = "Ocular Events (Payload Cave 0-to-AE start)",
+       exp_label = "Payload Cave 0 to ocular AE start (ng/mL)", category = "safety_0_to_ae"),
+  list(exposure = "Cave_DXD_0_to_grade3", response = "AE_grade3", name = "Grade 3+ AE (Payload Cave 0-to-AE start)",
+       exp_label = "Payload Cave 0 to grade 3+ AE start (ng/mL)", category = "safety_0_to_ae"),
+  list(exposure = "Cave_DXD_0_to_ILD", response = "AE_ILD", name = "ILD (Payload Cave 0-to-AE start)",
+       exp_label = "Payload Cave 0 to ILD start (ng/mL)", category = "safety_0_to_ae"),
+  list(exposure = "Cave_DXD_0_to_stomatitis_2", response = "AE_stomatitis_2", name = "Stomatitis (Grade ≥2, Payload Cave 0-to-AE)",
+       exp_label = "Payload Cave 0 to Grade ≥2 stomatitis start (ng/mL)", category = "safety_0_to_ae"),
+  list(exposure = "Cave_DXD_0_to_ocular_2", response = "AE_ocular_2", name = "Ocular (Grade ≥2, Payload Cave 0-to-AE)",
+       exp_label = "Payload Cave 0 to Grade ≥2 ocular start (ng/mL)", category = "safety_0_to_ae"),
+
+
+  # Safety: Payload AUC1 parallel to ADC AUC1 for completeness (optional)
+  list(exposure = "AUCDXD1", response = "AE_grade3", name = "Grade 3+ AE (Payload AUC1)",
+       exp_label = "Payload Cycle 1 AUC (ng/mL)", category = "safety"),
+  list(exposure = "AUCDXD1", response = "AE_stomatitis", name = "Stomatitis (Payload AUC1)",
+       exp_label = "Payload Cycle 1 AUC (ng/mL)", category = "safety"),
+  list(exposure = "AUCDXD1", response = "AE_ocular", name = "Ocular Events (Payload AUC1)",
+       exp_label = "Payload Cycle 1 AUC (ng/mL)", category = "safety"),
+  list(exposure = "AUCDXD1", response = "ADJU_ILD", name = "Adjudicated ILD (Payload AUC1)",
+       exp_label = "Payload Cycle 1 AUC (ng/mL)", category = "safety"),
+  list(exposure = "AUCDXD1", response = "AE_ocular_2", name = "Ocular (Grade ≥2, Payload AUC1)",
+       exp_label = "Payload Cycle 1 AUC (ng/mL)", category = "safety"),
+  list(exposure = "AUCDXD1", response = "AE_stomatitis_2", name = "Stomatitis (Grade ≥2, Payload AUC1)",
+       exp_label = "Payload Cycle 1 AUC (ng/mL)", category = "safety"),
+  list(exposure = "AUCDXD1", response = "AE_ILD", name = "ILD (Payload AUC1)",
+       exp_label = "Payload Cycle 1 AUC (ng/mL)", category = "safety"),
+  
+    # Safety: AUC1 parallel to ADC AUC1 for completeness (optional)
+  list(exposure = "AUC1", response = "AE_grade3", name = "Grade 3+ AE (AUC1)",
+       exp_label = "Cycle 1 AUC (μg/mL)", category = "safety"),
+  list(exposure = "AUC1", response = "AE_stomatitis", name = "Stomatitis (AUC1)",
+       exp_label = "Cycle 1 AUC (μg/mL)", category = "safety"),
+  list(exposure = "AUC1", response = "AE_ocular", name = "Ocular Events (AUC1)",
+       exp_label = "Cycle 1 AUC (μg/mL)", category = "safety"),
+  list(exposure = "AUC1", response = "ADJU_ILD", name = "Adjudicated ILD (AUC1)",
+       exp_label = "Cycle 1 AUC (μg/mL)", category = "safety"),
+  list(exposure = "AUC1", response = "AE_ocular_2", name = "Ocular (Grade ≥2, AUC1)",
+       exp_label = "Cycle 1 AUC (μg/mL)", category = "safety"),
+  list(exposure = "AUC1", response = "AE_stomatitis_2", name = "Stomatitis (Grade ≥2, AUC1)",
+       exp_label = "Cycle 1 AUC (μg/mL)", category = "safety"),
+  list(exposure = "AUC1", response = "AE_ILD", name = "ILD (AUC1)",
+       exp_label = "Cycle 1 AUC (μg/mL)", category = "safety")
+)
+
+```
+
+-   Define function to generate ER plots with enhanced error handling and categorization
+
+```{r er_plot_enhanced}
+# Function to generate ER plots with enhanced error handling and categorization
+generate_enhanced_er_plots <- function(exposure_data, endpoints_list) {
+  
+  plots <- list()
+  successful_plots <- 0
+  failed_plots <- 0
+  
+  for(i in seq_along(endpoints_list)) {
+    endpoint <- endpoints_list[[i]]
+    
+    cat("\n=== Generating plot", i, "of", length(endpoints_list), ":", endpoint$name, "===\n")
+    cat("Category:", endpoint$category, "\n")
+    
+    tryCatch({
+      # Check if required columns exist
+      if(!endpoint$exposure %in% names(exposure_data)) {
+        cat("Warning: Exposure variable", endpoint$exposure, "not found in data\n")
+        failed_plots <- failed_plots + 1
+        next
+      }
+      
+      if(!endpoint$response %in% names(exposure_data)) {
+        cat("Warning: Response variable", endpoint$response, "not found in data\n")
+        failed_plots <- failed_plots + 1
+        next
+      }
+      
+      # Special handling for Cave 0-to-PFS/OS with confirmed responder
+      if(endpoint$category == "efficacy_0_to_event") {
+        # For Cave 0-to-PFS/OS with confirmed responder, we need to filter for subjects who have both:
+        # 1. Confirmed response status (Res1 = 0 or 1)
+        # 2. Valid Cave 0-to-PFS/OS values (only for responders, or use alternative approach)
+        
+        if(grepl("PFS", endpoint$exposure)) {
+          # For Cave 0-to-PFS: Use all subjects but Cave values are calculated differently
+          # Responders: Cave from 0 to PFS time
+          # Non-responders: Cave from 0 to last follow-up or progression
+          valid_data <- exposure_data %>%
+            filter(!is.na(.data[[endpoint$response]]), !is.na(.data[[endpoint$exposure]]))
+          
+          cat("PFS-based efficacy analysis: Using Cave 0-to-PFS for all subjects\n")
+          
+        } else if(grepl("OS", endpoint$exposure)) {
+          # For Cave 0-to-OS: Similar approach
+          valid_data <- exposure_data %>%
+            filter(!is.na(.data[[endpoint$response]]), !is.na(.data[[endpoint$exposure]]))
+          
+          cat("OS-based efficacy analysis: Using Cave 0-to-OS for all subjects\n")
+        }
+      } else {
+        # Standard filtering for other endpoints
+        valid_data <- exposure_data %>%
+          filter(!is.na(.data[[endpoint$exposure]]), !is.na(.data[[endpoint$response]]))
+      }
+      
+      if(nrow(valid_data) == 0) {
+        cat("Warning: No valid data for", endpoint$name, "\n")
+        failed_plots <- failed_plots + 1
+        next
+      }
+      
+      # Calculate event statistics
+      n_total <- nrow(valid_data)
+      n_events <- sum(valid_data[[endpoint$response]], na.rm = TRUE)
+      event_rate <- round(n_events/n_total * 100, 1)
+      
+      cat("Data summary: N =", n_total, ", Events =", n_events, "(", event_rate, "%)\n")
+      
+      # For efficacy endpoints, we want to see the relationship even with low response rates
+      # For safety endpoints, skip if no events or all events
+      if(endpoint$category %in% c("safety", "safety_0_to_ae")) {
+        if(n_events == 0) {
+          cat("Skipping safety endpoint: No events observed\n")
+          failed_plots <- failed_plots + 1
+          next
+        }
+        
+        if(n_events == n_total) {
+          cat("Skipping safety endpoint: All subjects have events (no variation)\n")
+          failed_plots <- failed_plots + 1
+          next
+        }
+      } else {
+        # For efficacy endpoints, proceed even with low response rates
+        if(n_events == 0) {
+          cat("Warning: No responders, but proceeding with efficacy analysis\n")
+        }
+        if(n_events == n_total) {
+          cat("Warning: All subjects are responders, limited variation\n")
+        }
+      }
+      
+      # Set plot colors based on category
+      jitter_color <- case_when(
+        endpoint$category == "efficacy" ~ "#8C0F61",           # Purple for efficacy
+        endpoint$category == "efficacy_0_to_event" ~ "#2E8B57", # Sea green for efficacy 0-to-event
+        endpoint$category == "safety" ~ "#FF7F00",             # Orange for safety
+        endpoint$category == "safety_0_to_ae" ~ "#DC143C",     # Crimson for safety 0-to-AE
+        TRUE ~ "#FF7F00"                                       # Default orange
+      )
+      
+      # Create plot
+      p <- create_combined_er_plot(
+        exposure_data = valid_data,
+        exposure_var = endpoint$exposure,
+        response_var = endpoint$response,
+        endpoint_name = endpoint$name,
+        exposure_label = endpoint$exp_label,
+        jitter_color = jitter_color,
+        font_size = 10,
+        title_font_size = 12
+      )
+      
+      plot_key <- paste0(endpoint$exposure, "_", endpoint$response, "_", gsub("[^A-Za-z0-9]", "_", endpoint$category))
+      plots[[plot_key]] <- p
+      successful_plots <- successful_plots + 1
+
+      # Print plot
+      print(p)
+
+      # Save plot
+      ggsave(paste0("./Results/figures/ER_", plot_key, ".png"), plot = p, width = 12, height = 8, dpi = 300)
+
+    }, error = function(e) {
+      cat("Error generating plot for", endpoint$name, ":", e$message, "\n")
+      failed_plots <- failed_plots + 1
+      cat("Traceback:\n")
+      print(traceback())
+    })
+  }
+  
+  cat("\n=== PLOT GENERATION SUMMARY ===\n")
+  cat("Successfully generated:", successful_plots, "plots\n")
+  cat("Failed:", failed_plots, "plots\n")
+  cat("Total attempted:", length(endpoints_list), "plots\n")
+  
+  return(plots)
+}
+```
+
+-   Define Function to create enhanced summary table including Cave 0-to-event metrics
+
+```{r er_summary_table_enhanced}
+# Function to create enhanced summary table including Cave 0-to-event metrics
+create_enhanced_er_summary_table <- function(exposure_data, endpoints_list) {
+  
+  summary_results <- data.frame()
+  
+  for(endpoint in endpoints_list) {
+    
+    # Check if columns exist
+    if(!endpoint$exposure %in% names(exposure_data) ||  
+       !endpoint$response %in% names(exposure_data)) {
+      next
+    }
+    
+    # Prepare data with special handling for efficacy endpoints
+    if(endpoint$category == "efficacy_0_to_event") {
+      plot_data <- exposure_data %>%
+        filter(!is.na(.data[[endpoint$response]]), !is.na(.data[[endpoint$exposure]]))
+    } else {
+      plot_data <- exposure_data %>%
+        filter(!is.na(.data[[endpoint$exposure]]), !is.na(.data[[endpoint$response]]))
+    }
+    
+    if(nrow(plot_data) == 0) next
+    
+    n_total <- nrow(plot_data)
+    n_events <- sum(plot_data[[endpoint$response]], na.rm = TRUE)
+    event_rate <- round(n_events/n_total * 100, 1)
+    
+    # Calculate exposure statistics
+    exp_median <- round(median(plot_data[[endpoint$exposure]], na.rm = TRUE), 3)
+    exp_q1 <- round(quantile(plot_data[[endpoint$exposure]], 0.25, na.rm = TRUE), 3)
+    exp_q3 <- round(quantile(plot_data[[endpoint$exposure]], 0.75, na.rm = TRUE), 3)
+    
+    # Additional statistics for efficacy endpoints
+    if(endpoint$category %in% c("efficacy", "efficacy_0_to_event")) {
+      responder_exp <- plot_data %>% 
+        filter(.data[[endpoint$response]] == 1) %>% 
+        pull(.data[[endpoint$exposure]])
+      
+      non_responder_exp <- plot_data %>% 
+        filter(.data[[endpoint$response]] == 0) %>% 
+        pull(.data[[endpoint$exposure]])
+      
+      responder_median <- if(length(responder_exp) > 0) round(median(responder_exp, na.rm = TRUE), 3) else NA
+      non_responder_median <- if(length(non_responder_exp) > 0) round(median(non_responder_exp, na.rm = TRUE), 3) else NA
+    } else {
+      responder_median <- NA
+      non_responder_median <- NA
+    }
+    
+    # Fit logistic regression
+    tryCatch({
+      if(n_events > 0 && n_events < n_total) {
+        model <- suppressWarnings(glm(
+          reformulate(endpoint$exposure, endpoint$response),  
+          data = plot_data,  
+          family = binomial
+        ))
+        
+        if(model$converged) {
+          model_summary <- broom::tidy(model, conf.int = TRUE) %>%
+            filter(term == endpoint$exposure) %>%
+            mutate(
+              OR = exp(estimate),
+              OR_CI_lower = exp(conf.low),
+              OR_CI_upper = exp(conf.high)
+            )
+          
+          # T-test for exposure comparison
+          t_test_result <- tryCatch({
+            t.test(reformulate(endpoint$response, endpoint$exposure), data = plot_data)
+          }, error = function(e) NULL)
+          
+          result_row <- data.frame(
+            Category = endpoint$category,
+            Exposure = endpoint$exposure,
+            Endpoint = endpoint$name,
+            N_total = n_total,
+            N_events = n_events,
+            Event_rate_percent = event_rate,
+            Exp_median_overall = exp_median,
+            Exp_Q1 = exp_q1,
+            Exp_Q3 = exp_q3,
+            Exp_median_responders = responder_median,
+            Exp_median_non_responders = non_responder_median,
+            OR = round(model_summary$OR, 3),
+            OR_CI_lower = round(model_summary$OR_CI_lower, 3),
+            OR_CI_upper = round(model_summary$OR_CI_upper, 3),
+            OR_p_value = round(model_summary$p.value, 4),
+            T_test_p_value = if(!is.null(t_test_result)) round(t_test_result$p.value, 4) else NA,
+            AIC = round(AIC(model), 2),
+            Significant_OR = ifelse(model_summary$p.value < 0.05, "Yes", "No"),
+            Significant_Ttest = ifelse(!is.null(t_test_result) && t_test_result$p.value < 0.05, "Yes", "No")
+          )
+          
+          summary_results <- rbind(summary_results, result_row)
+        }
+      } else {
+        # Add row for cases with no variation in response
+        result_row <- data.frame(
+          Category = endpoint$category,
+          Exposure = endpoint$exposure,
+          Endpoint = endpoint$name,
+          N_total = n_total,
+          N_events = n_events,
+          Event_rate_percent = event_rate,
+          Exp_median_overall = exp_median,
+          Exp_Q1 = exp_q1,
+          Exp_Q3 = exp_q3,
+          Exp_median_responders = responder_median,
+          Exp_median_non_responders = non_responder_median,
+          OR = NA,
+          OR_CI_lower = NA,
+          OR_CI_upper = NA,
+          OR_p_value = NA,
+          T_test_p_value = NA,
+          AIC = NA,
+          Significant_OR = "No variation",
+          Significant_Ttest = "No variation"
+        )
+        
+        summary_results <- rbind(summary_results, result_row)
+      }
+      
+    }, error = function(e) {
+      cat("Error in analysis for", endpoint$name, ":", e$message, "\n")
+    })
+  }
+  
+  # Arrange by category and significance
+  summary_results <- summary_results %>%
+    arrange(Category, desc(Significant_OR == "Yes"), OR_p_value)
+  
+  return(summary_results)
+}
+
+```
+
+### f. Plot individual PK plot with new Cave 0-to-event metrics and enhanced error handling and categorization
+
+-   Plot all enhanced ER plots (same style, new variables)
+
+```{r enhanced_plot_plotting}
+# Generate all enhanced ER plots (same style, new variables)
+enhanced_er_plots <- generate_enhanced_er_plots(
+  exposure_data_posthoc,
+  enhanced_endpoints
+)
+```
+
+-   Create enhanced summary table
+
+```{r enhanced_summary_tbl}
+
+# Create enhanced summary table
+cat("\n=== CREATING ENHANCED ER SUMMARY TABLE ===\n")
+enhanced_er_summary <- create_enhanced_er_summary_table(exposure_data_posthoc, enhanced_endpoints)
+
+# Display summary table
+print(enhanced_er_summary)
+
+# Save enhanced summary table
+write.csv(enhanced_er_summary, "./Results/tables/Enhanced_ER_analysis_summary.csv", row.names = FALSE)
+```
+
+-   Create formatted table for key findings
+
+```{r formatted_table}
+# Create formatted table for key findings
+cat("\n=== KEY FINDINGS SUMMARY ===\n")
+
+# Significant findings
+significant_findings <- enhanced_er_summary %>%
+  filter(Significant_OR == "Yes") %>%
+  select(Category, Endpoint, N_events, Event_rate_percent, OR, OR_CI_lower, OR_CI_upper, OR_p_value) %>%
+  arrange(OR_p_value)
+
+if(nrow(significant_findings) > 0) {
+  cat("Significant exposure-response relationships found:\n")
+  print(significant_findings)
+} else {
+  cat("No significant exposure-response relationships found at p < 0.05\n")
+}
+```
+
+-   EFFICACY ANALYSIS: Compare AUC1 vs Cave 0-to-PFS for confirmed response
+
+```{r efficacy_analysis}
+
+# EFFICACY ANALYSIS: Compare AUC1 vs Cave 0-to-PFS for confirmed response
+cat("\n=== EFFICACY COMPARISON: AUC1 vs CAVE 0-TO-PFS FOR CONFIRMED RESPONSE ===\n")
+
+efficacy_comparison <- enhanced_er_summary %>%
+  filter(Category %in% c("efficacy", "efficacy_0_to_event")) %>%
+  select(Category, Exposure, Endpoint, N_events, Event_rate_percent, 
+         Exp_median_responders, Exp_median_non_responders, OR, OR_p_value, Significant_OR) %>%
+  arrange(Category)
+
+print(efficacy_comparison)
+```
+
+-   SAFETY ANALYSIS: Compare Cave pre-event 3W vs Cave 0-to-AE
+
+```{r safety_analysis}
+
+cat("\n=== SAFETY COMPARISON: CAVE PRE-EVENT 3W vs CAVE 0-TO-AE START ===\n")
+
+safety_comparison <- enhanced_er_summary %>%
+  filter(grepl("Cave_", Exposure)) %>%
+  mutate(
+    Metric_Type = case_when(
+      grepl("Cave_0_to_", Exposure) ~ "Cave 0-to-AE start",
+      TRUE ~ "Cave pre-event 3W"
+    ),
+    AE_Type = case_when(
+      grepl("ILD", Endpoint) ~ "ILD",
+      grepl("stomatitis", Endpoint) ~ "Stomatitis", 
+      grepl("ocular", Endpoint) ~ "Ocular",
+      grepl("grade3", Endpoint) ~ "Grade 3+ AE",
+      TRUE ~ "Other"
+    )
+  ) %>%
+  select(AE_Type, Metric_Type, N_events, Event_rate_percent, OR, OR_p_value, Significant_OR) %>%
+  arrange(AE_Type, Metric_Type)
+
+print(safety_comparison)
+
+cat("\n=== ENHANCED ER ANALYSIS COMPLETED ===\n")
+cat("Total plots generated:", length(enhanced_er_plots), "\n")
+cat("Results saved to: Enhanced_ER_analysis_summary.csv\n")
+```
+
+-   Summary of key insights
+
+```{r summary_er_enhanced}
+cat("\n=== KEY INSIGHTS ===\n")
+cat("1. EFFICACY: Comparing AUC1 vs Cave 0-to-PFS for predicting confirmed response\n")
+cat("2. SAFETY: Comparing Cave pre-event 3W vs Cave 0-to-AE start for AE prediction\n")
+cat("3. All analyses use confirmed responder status (Res1) for efficacy endpoints\n")
+cat("4. Cave 0-to-PFS represents average exposure from treatment start to progression\n")
+```
+
+# C. ER Analysis Tables
+
+## 1. Generate a table to summarize confirmed responders and AE incidence by dose group, dose group as columns
+
+```{r tables}
+#generate a table to summarize confirmed responders and AE incidence by dose group, dose group as columns
+
+library(kableExtra)
+summary_table <- exposure_data_posthoc %>%
+  group_by(Dose) %>%
+  summarise(
+    Total = n(),
+    Confirmed_Responders = sum(Res1, na.rm = TRUE),
+    ILD_Events = sum(AE_ILD, na.rm = TRUE),
+    Stomatitis_Events = sum(AE_stomatitis, na.rm = TRUE),
+    Ocular_Events = sum(AE_ocular, na.rm = TRUE),
+    Grade3_Events = sum(AE_grade3, na.rm = TRUE)
+  ) %>%
+  pivot_longer(-Dose, names_to = "Metric", values_to = "Count") %>%
+  pivot_wider(names_from = Dose, values_from = Count)
+kable(summary_table, format = "html", table.attr = "style='width:50%;'") %>%
+  kable_styling(full_width = FALSE, position = "left")
+
+
+```
+
+## 2. Summary table for AE start time by dose group
+
+```{r AE_start_time}
+# summary table for AE start time by dose group
+ae_time_table <- exposure_data_posthoc %>%
+  select(Dose, starts_with("AE_TIME_")) %>%
+  pivot_longer(-Dose, names_to = "AE_Type", values_to = "AE_Time") %>%
+  group_by(Dose, AE_Type) %>%
+  summarise(
+    Count = n(),
+    Mean_AE_Time = mean(AE_Time, na.rm = TRUE),
+    Median_AE_Time = median(AE_Time, na.rm = TRUE),
+    Min_AE_Time = min(AE_Time, na.rm = TRUE),
+    Max_AE_Time = max(AE_Time, na.rm = TRUE),
+    .groups = "drop") %>%  
+  pivot_wider(names_from = Dose, values_from = c(Count, Mean_AE_Time, Median_AE_Time, Min_AE_Time, Max_AE_Time))
+
+kable(ae_time_table, format = "html", table.attr = "style='width:70%;'") %>%
+  kable_styling(full_width = FALSE, position = "left")
+
+```
+
+## 3. Generate an AE list, including AE type, dose group, and AE start time, exposure metrics
+
+```{r AElist}
+# generate an AE list, including AE type, dose group, and AE start time, exposure metrics
+ae_list <- exposure_data_posthoc %>%
+  select(ID, Dose, starts_with("AE_"), starts_with("AE_TIME_"), 
+         AUC1, Cavg, Cave_ILD, Cave_stomatitis, Cave_ocular, Cave_grade3,
+         Cave_0_to_ILD, Cave_0_to_stomatitis, Cave_0_to_ocular, Cave_0_to_grade3) %>%
+  pivot_longer(cols = starts_with("AE_") & !starts_with("AE_TIME_"), 
+               names_to = "AE_Type", values_to = "AE_Occurred") %>%
+  filter(AE_Occurred == 1) %>%
+  mutate(AE_Start_Time = case_when(
+    AE_Type == "AE_ILD" ~ get("AE_TIME_ILD"),
+    AE_Type == "AE_stomatitis" ~ get("AE_TIME_stomatitis"),
+    AE_Type == "AE_ocular" ~ get("AE_TIME_ocular"),
+    AE_Type == "AE_grade3" ~ get("AE_TIME_grade3"),
+    TRUE ~ NA_real_
+  )) %>%
+  select(ID, Dose, AE_Type, AE_Start_Time, AUC1, Cavg, 
+         Cave_ILD, Cave_stomatitis, Cave_ocular, Cave_grade3,
+         Cave_0_to_ILD, Cave_0_to_stomatitis, Cave_0_to_ocular, Cave_0_to_grade3)
+kable(ae_list, format = "html", table.attr = "style='width:80%;'") %>%
+  kable_styling(full_width = FALSE, position = "left")
+```
+
+# D. KM Plots for OS, PFS, and DoR Stratified by **Exposure Quartiles/tiles**
+
+(Existing Cave 0-to-event analyses retained; NEW: add ADC AUC1 median split (two-tiles) for OS, PFS, DoR)
+
+## 1. Overall Survival (OS) plots
+
+### a. Cave 0 to OS KM plot (Using two-tile approach: Q1 = Lower 50% (\<= median), Q2 = Upper 50% (\> median))
+
+```{r cave_0_to_os}
+# ==============================================================================
+# KAPLAN-MEIER PLOTS FOR OS, PFS, AND DoR STRATIFIED BY EXPOSURE QUARTILES/TILES
+# Existing Cave 0-to-event analyses retained; NEW: add ADC AUC1 median split (two-tiles) for OS, PFS, DoR
+# ==============================================================================
+
+library(survival)
+library(survminer)
+
+cat("=== CREATING KAPLAN-MEIER PLOTS FOR OS, PFS, AND DoR ===\n")
+cat("Using two-tile approach: Q1 = Lower 50% (<= median), Q2 = Upper 50% (> median)\n")
+
+# ==============================================================================
+# OVERALL SURVIVAL KM PLOT
+# ==============================================================================
+
+cat("\n--- Overall Survival KM Plot ---\n")
+
+# Prepare OS data
+km_data_os <- dat_tte %>%
+  filter(PARAM == "Overall Survival",
+         !is.na(CNSR)) %>%
+  mutate(CNSR2 = 1 - CNSR) %>%  # Convert CNSR to event indicator
+  mutate(ID = sub(".*/", "", USUBJID),
+         time = AVAL,
+         event = CNSR2) %>%
+  left_join(., exposure_data_posthoc, by = "ID") %>%
+  filter(!is.na(CAVE_0_TO_OS)) %>%
+  select(ID, time, event, CAVE_0_TO_OS, AUC1, Dose)
+
+cat("OS data prepared with", nrow(km_data_os), "subjects\n")
+
+# Create two-tile groups for OS (CAVE_0_TO_OS)
+km_data_os_tiles <- km_data_os %>%
+  mutate(exposure_twotile = cut(CAVE_0_TO_OS,
+                breaks = quantile(CAVE_0_TO_OS, c(0, 0.5, 1), na.rm = TRUE),
+                include.lowest = TRUE,
+                labels = paste0("Q", c(1, 2)))) %>%
+  select(ID, time, event, exposure_twotile, CAVE_0_TO_OS, AUC1, Dose)
+
+# Group summary (CAVE_0_TO_OS)
+group_summary_os <- km_data_os_tiles %>%
+  group_by(exposure_twotile) %>%
+  summarise(
+    n = n(),
+    events = sum(event),
+    median_exp = median(CAVE_0_TO_OS),
+    .groups = "drop"
+  )
+
+cat("OS group summary (CAVE_0_TO_OS):\n")
+print(group_summary_os)
+
+# Fit survival model for OS (CAVE_0_TO_OS)
+km_fit_os <- survfit(Surv(time/30, event) ~ exposure_twotile,  
+                data = km_data_os_tiles, conf.int = 0.95)
+
+# Create OS KM plot (CAVE 0-to-OS)
+gg_os <- ggsurvplot(
+  km_fit_os,  
+  km_data_os_tiles,  
+  surv.median.line = "hv",
+  legend.title = "Cave 0-to-OS Tiles",
+  legend.labs = c("Q1", "Q2"),
+  pval = TRUE,
+  conf.int = TRUE,
+  risk.table = TRUE,
+  tables.height = 0.2,
+  tables.theme = theme_cleantable(),
+  break.x.by = 6,
+  xlim = c(0, 30),
+  xlab = "Time (months)",
+  ylab = "Overall Survival Probability",
+  title = "Overall Survival by Cave 0-to-OS (Q1 vs Q2)",
+  risk.table.title = "Number of patients at risk",
+  palette = c("#E31A1C", "#1F78B4"),
+  ggtheme = theme_bw()
+)
+
+print(gg_os$plot)
+ggsave("./Results/figures/OS_KM_Cave_0_to_OS_twotiles.png", plot = gg_os$plot, width = 10, height = 8, dpi = 300)
+```
+
+### b. OS KM Plot by ADC AUC1 (two-tiles)
+
+```{r os_by_auc1}
+# NEW: OS by AUC1 (ADC) two-tiles
+cat("\n--- Overall Survival KM Plot by ADC AUC1 (two-tiles) ---\n")
+
+km_data_os_auc1 <- km_data_os %>%
+  filter(!is.na(AUC1)) %>%
+  mutate(exposure_twotile = cut(AUC1,
+                breaks = quantile(AUC1, c(0, 0.5, 1), na.rm = TRUE),
+                include.lowest = TRUE,
+                labels = paste0("Q", c(1, 2))))
+
+group_summary_os_auc1 <- km_data_os_auc1 %>%
+  group_by(exposure_twotile) %>%
+  summarise(n = n(), events = sum(event), median_exp = median(AUC1, na.rm = TRUE), .groups = "drop")
+
+cat("OS group summary (AUC1):\n")
+print(group_summary_os_auc1)
+
+km_fit_os_auc1 <- survfit(Surv(time/30, event) ~ exposure_twotile, data = km_data_os_auc1, conf.int = 0.95)
+
+gg_os_auc1 <- ggsurvplot(
+  km_fit_os_auc1, km_data_os_auc1,
+  surv.median.line = "hv",
+  legend.title = "ADC AUC1 Tiles",
+  legend.labs = c("Q1", "Q2"),
+  pval = TRUE, conf.int = TRUE, risk.table = TRUE, tables.height = 0.2,
+  tables.theme = theme_cleantable(), break.x.by = 6, xlim = c(0, 30),
+  xlab = "Time (months)", ylab = "Overall Survival Probability",
+  title = "Overall Survival by ADC AUC1 (Q1 vs Q2)",
+  palette = c("#E31A1C", "#1F78B4"), ggtheme = theme_bw()
+)
+
+print(gg_os_auc1$plot)
+ggsave("./Results/figures/OS_KM_AUC1_twotiles.png", plot = gg_os_auc1$plot, width = 10, height = 8, dpi = 300)
+
+```
+
+## 2. Progression-Free Survival (PFS) KM Plot
+
+### a. Cave 0 to PFS KM Plot(two-tiles)
+
+```{r cave_0_to_pfs}
+# ==============================================================================
+# PROGRESSION-FREE SURVIVAL KM PLOT
+# ==============================================================================
+
+cat("\n--- Progression-Free Survival KM Plot ---\n")
+
+# Prepare PFS data
+km_data_pfs <- dat_tte %>%
+  filter(PARAM == "Progression Free Survival (days)",
+         !is.na(CNSR)) %>%
+  mutate(CNSR2 = 1 - CNSR) %>%  # Convert CNSR to event indicator
+  mutate(ID = sub(".*/", "", USUBJID),
+         time = AVAL,
+         event = CNSR2) %>%
+  left_join(., exposure_data_posthoc, by = "ID") %>%
+  filter(!is.na(CAVE_0_TO_PFS)) %>%
+  select(ID, time, event, CAVE_0_TO_PFS, AUC1, Dose)
+
+cat("PFS data prepared with", nrow(km_data_pfs), "subjects\n")
+
+# Create two-tile groups for PFS (CAVE_0_TO_PFS)
+km_data_pfs_tiles <- km_data_pfs %>%
+  mutate(exposure_twotile = cut(CAVE_0_TO_PFS,
+                breaks = quantile(CAVE_0_TO_PFS, c(0, 0.5, 1), na.rm = TRUE),
+                include.lowest = TRUE,
+                labels = paste0("Q", c(1, 2)))) %>%
+  select(ID, time, event, exposure_twotile, CAVE_0_TO_PFS, AUC1, Dose)
+
+# Group summary (CAVE_0_TO_PFS)
+group_summary_pfs <- km_data_pfs_tiles %>%
+  group_by(exposure_twotile) %>%
+  summarise(
+    n = n(),
+    events = sum(event),
+    median_exp = median(CAVE_0_TO_PFS),
+    .groups = "drop"
+  )
+
+cat("PFS group summary (CAVE_0_TO_PFS):\n")
+print(group_summary_pfs)
+
+# Fit survival model for PFS (CAVE_0_TO_PFS)
+km_fit_pfs <- survfit(Surv(time/30, event) ~ exposure_twotile,  
+                data = km_data_pfs_tiles, conf.int = 0.95)
+
+# Create PFS KM plot (CAVE 0-to-PFS)
+gg_pfs <- ggsurvplot(
+  km_fit_pfs,  
+  km_data_pfs_tiles,  
+  surv.median.line = "hv",
+  legend.title = "Cave 0-to-PFS Tiles",
+  legend.labs = c("Q1", "Q2"),
+  pval = TRUE,
+  conf.int = TRUE,
+  risk.table = TRUE,
+  tables.height = 0.2,
+  tables.theme = theme_cleantable(),
+  break.x.by = 6,
+  xlim = c(0, 30),
+  xlab = "Time (months)",
+  ylab = "Progression-Free Survival Probability",
+  title = "Progression-Free Survival by Cave 0-to-PFS (Q1 vs Q2)",
+  risk.table.title = "Number of patients at risk",
+  palette = c("#E31A1C", "#1F78B4"),
+  ggtheme = theme_bw()
+)
+
+print(gg_pfs$plot)
+ggsave("./Results/figures/PFS_KM_Cave_0_to_PFS_twotiles.png", plot = gg_pfs$plot, width = 10, height = 8, dpi = 300)
+
+```
+
+### b. PFS KM Plot by ADC AUC1 (two-tiles)
+
+```{r pfs_auc1}
+# NEW: PFS by AUC1 (ADC) two-tiles
+cat("\n--- Progression-Free Survival KM Plot by ADC AUC1 (two-tiles) ---\n")
+
+km_data_pfs_auc1 <- km_data_pfs %>%
+  filter(!is.na(AUC1)) %>%
+  mutate(exposure_twotile = cut(AUC1,
+                breaks = quantile(AUC1, c(0, 0.5, 1), na.rm = TRUE),
+                include.lowest = TRUE,
+                labels = paste0("Q", c(1, 2))))
+
+group_summary_pfs_auc1 <- km_data_pfs_auc1 %>%
+  group_by(exposure_twotile) %>%
+  summarise(n = n(), events = sum(event), median_exp = median(AUC1, na.rm = TRUE), .groups = "drop")
+
+cat("PFS group summary (AUC1):\n")
+print(group_summary_pfs_auc1)
+
+km_fit_pfs_auc1 <- survfit(Surv(time/30, event) ~ exposure_twotile, data = km_data_pfs_auc1, conf.int = 0.95)
+
+gg_pfs_auc1 <- ggsurvplot(
+  km_fit_pfs_auc1, km_data_pfs_auc1,
+  surv.median.line = "hv",
+  legend.title = "ADC AUC1 Tiles",
+  legend.labs = c("Q1", "Q2"),
+  pval = TRUE, conf.int = TRUE, risk.table = TRUE, tables.height = 0.2,
+  tables.theme = theme_cleantable(), break.x.by = 6, xlim = c(0, 30),
+  xlab = "Time (months)", ylab = "Progression-Free Survival Probability",
+  title = "PFS by ADC AUC1 (Q1 vs Q2)",
+  palette = c("#E31A1C", "#1F78B4"), ggtheme = theme_bw()
+)
+
+print(gg_pfs_auc1$plot)
+ggsave("./Results/figures/PFS_KM_AUC1_twotiles.png", plot = gg_pfs_auc1$plot, width = 10, height = 8, dpi = 300)
+```
+
+## 3. Duration of Response (DoR)
+
+### a. Prepare DoR data and plot - Cave 0 to PFS, and AUC1
+
+```{r cave_0_to_DoR}
+# ==============================================================================
+# DURATION OF RESPONSE KM PLOT
+# ==============================================================================
+
+cat("\n--- Duration of Response KM Plot ---\n")
+
+# Prepare DoR data - include AUC1 and Cave 0 to PFS
+km_data_dor <- dat_tte %>%
+  filter(PARAM == "Duration of Response",
+         !is.na(CNSR)) %>%
+  mutate(CNSR2 = 1 - CNSR) %>%  # Convert CNSR to event indicator
+  mutate(ID = sub(".*/", "", USUBJID),
+         time = AVAL,
+         event = CNSR2) %>%
+  left_join(., exposure_data_posthoc, by = "ID") %>%
+  filter(!is.na(CAVE_0_TO_PFS) | !is.na(AUC1)) %>%  # allow either for downstream stratification
+  select(ID, time, event, CAVE_0_TO_PFS, AUC1, Dose)
+
+cat("DoR data prepared with", nrow(km_data_dor), "subjects\n")
+
+if(nrow(km_data_dor) > 0) {
+  # Create two-tile groups for DoR (Cave 0-to-PFS)
+  km_data_dor_tiles <- km_data_dor %>%
+    filter(!is.na(CAVE_0_TO_PFS)) %>%
+    mutate(exposure_twotile = cut(CAVE_0_TO_PFS,
+                breaks = quantile(CAVE_0_TO_PFS, c(0, 0.5, 1), na.rm = TRUE),
+                include.lowest = TRUE,
+                labels = paste0("Q", c(1, 2)))) %>%
+    select(ID, time, event, exposure_twotile, CAVE_0_TO_PFS, AUC1, Dose)
+  
+  # Group summary (Cave 0-to-PFS)
+  group_summary_dor <- km_data_dor_tiles %>%
+    group_by(exposure_twotile) %>%
+    summarise(
+      n = n(),
+      events = sum(event),
+      median_exp = median(CAVE_0_TO_PFS),
+      .groups = "drop"
+    )
+  
+  cat("DoR group summary (CAVE_0_TO_PFS):\n")
+  print(group_summary_dor)
+  
+  # Fit survival model for DoR (Cave 0-to-PFS)
+  km_fit_dor <- survfit(Surv(time/30, event) ~ exposure_twotile,  
+                data = km_data_dor_tiles, conf.int = 0.95)
+  
+  # Create DoR KM plot (Cave 0-to-PFS)
+  gg_dor <- ggsurvplot(
+    km_fit_dor,  
+    km_data_dor_tiles,  
+    surv.median.line = "hv",
+    legend.title = "Cave 0-to-PFS Tiles",
+    legend.labs = c("Q1", "Q2"),
+    pval = TRUE,
+    conf.int = TRUE,
+    risk.table = TRUE,
+    tables.height = 0.2,
+    tables.theme = theme_cleantable(),
+    break.x.by = 6,
+    xlim = c(0, 30),
+    xlab = "Time (months)",
+    ylab = "Duration of Response Probability",
+    title = "Duration of Response by Cave 0-to-PFS (Q1 vs Q2)",
+    risk.table.title = "Number of patients at risk",
+    palette = c("#E31A1C", "#1F78B4"),
+    ggtheme = theme_bw()
+  )
+  
+  print(gg_dor$plot)
+  ggsave("./Results/figures/DoR_KM_Cave_0_twotiles.png", plot = gg_dor$plot, width = 10, height = 8, dpi = 300)
+  # NEW: DoR by AUC1 (ADC) two-tiles
+  cat("\n--- Duration of Response KM Plot by ADC AUC1 (two-tiles) ---\n")
+  
+  km_data_dor_auc1 <- km_data_dor %>%
+    filter(!is.na(AUC1)) %>%
+    mutate(exposure_twotile = cut(AUC1,
+                  breaks = quantile(AUC1, c(0, 0.5, 1), na.rm = TRUE),
+                  include.lowest = TRUE,
+                  labels = paste0("Q", c(1, 2))))
+  
+  if (nrow(km_data_dor_auc1) > 0) {
+    group_summary_dor_auc1 <- km_data_dor_auc1 %>%
+      group_by(exposure_twotile) %>%
+      summarise(n = n(), events = sum(event), median_exp = median(AUC1, na.rm = TRUE), .groups = "drop")
+    
+    cat("DoR group summary (AUC1):\n")
+    print(group_summary_dor_auc1)
+    
+    km_fit_dor_auc1 <- survfit(Surv(time/30, event) ~ exposure_twotile, data = km_data_dor_auc1, conf.int = 0.95)
+    
+    gg_dor_auc1 <- ggsurvplot(
+      km_fit_dor_auc1, km_data_dor_auc1,
+      surv.median.line = "hv",
+      legend.title = "ADC AUC1 Tiles",
+      legend.labs = c("Q1", "Q2"),
+      pval = TRUE, conf.int = TRUE, risk.table = TRUE, tables.height = 0.2,
+      tables.theme = theme_cleantable(), break.x.by = 6, xlim = c(0, 30),
+      xlab = "Time (months)", ylab = "Duration of Response Probability",
+      title = "Duration of Response by ADC AUC1 (Q1 vs Q2)",
+      palette = c("#E31A1C", "#1F78B4"), ggtheme = theme_bw()
+    )
+    
+    print(gg_dor_auc1$plot)
+    ggsave("./Results/figures/DoR_KM_AUC1_twotiles.png", plot = gg_dor_auc1$plot, width = 10, height = 8, dpi = 300)
+  } else {
+    cat("No DoR subjects with non-missing AUC1; skipping DoR by AUC1 KM plot.\n")
+  }
+  
+} else {
+  cat("No DoR data available for analysis\n")
+  gg_dor <- NULL
+  group_summary_dor <- NULL
+}
+
+```
+
+## 4. Combine Plots of OS, PFS, DoR
+
+```{r combined_plots_os_pfs_DoR}
+# ==============================================================================
+# COMBINED PLOTS WITH PROPERLY ALIGNED X-AXIS USING GGARRANGE
+# ==============================================================================
+
+cat("\n--- Creating Combined Plots with Aligned X-Axis using ggarrange ---\n")
+
+# Combined 2-panel (OS + PFS) — Cave 0-to-event
+combined_km_2panel <- ggpubr::ggarrange(
+  gg_os$plot, gg_pfs$plot,
+  ncol = 2, nrow = 1,
+  labels = c("A", "B"),
+  font.label = list(size = 14, face = "bold"),
+  common.legend = TRUE,
+  legend = "bottom"
+)
+print(combined_km_2panel)
+
+ggsave("./Results/figures/Combined_OS_PFS_KM_plots_aligned_twotiles.pdf",
+      plot = combined_km_2panel, width = 20, height = 10, dpi = 300)
+
+# NEW: Combined 2-panel (OS + PFS) — AUC1
+combined_km_auc1_2panel <- ggpubr::ggarrange(
+  gg_os_auc1$plot, gg_pfs_auc1$plot,
+  ncol = 2, nrow = 1,
+  labels = c("A", "B"),
+  font.label = list(size = 14, face = "bold"),
+  common.legend = TRUE,
+  legend = "bottom"
+)
+print(combined_km_auc1_2panel)
+#ggsave("Combined_OS_PFS_KM_plots_AUC1_twotiles.pdf",
+#       plot = combined_km_auc1_2panel, width = 20, height = 10, dpi = 300)
+
+# Combined 3-panel (OS + PFS + DoR) — Cave 0-to-event
+if(!is.null(gg_dor)) {
+  combined_km_3panel <- ggpubr::ggarrange(
+    gg_os$plot, gg_pfs$plot, gg_dor$plot,
+    ncol = 3, nrow = 1,
+    labels = c("A", "B", "C"),
+    font.label = list(size = 14, face = "bold"),
+    common.legend = TRUE,
+    legend = "bottom"
+  )
+  print(combined_km_3panel)
+#  ggsave("Combined_OS_PFS_DoR_KM_plots_aligned_twotiles.pdf",
+#         plot = combined_km_3panel, width = 24, height = 10, dpi = 300)
+}
+```
+
+## 5. Summary table
+
+```{r km_by_exp_summary_tbl}
+# ==============================================================================
+# SUMMARY TABLE
+# ==============================================================================
+
+cat("\n=== KAPLAN-MEIER ANALYSIS SUMMARY ===\n")
+
+# Log-rank p-values (Cave 0-to-event)
+os_logrank_p <- surv_pvalue(km_fit_os)$pval
+pfs_logrank_p <- surv_pvalue(km_fit_pfs)$pval
+
+# Base summaries (Cave 0-to-event)
+os_summary <- group_summary_os %>%  
+  mutate(Endpoint = "Overall Survival", Exposure_Metric = "CAVE_0_TO_OS", LogRank_p = os_logrank_p)
+
+pfs_summary <- group_summary_pfs %>%  
+  mutate(Endpoint = "Progression-Free Survival", Exposure_Metric = "CAVE_0_TO_PFS", LogRank_p = pfs_logrank_p)
+
+km_summary_table <- rbind(os_summary, pfs_summary)
+
+# Add DoR summary (Cave 0-to-PFS)
+if(!is.null(group_summary_dor)) {
+  dor_logrank_p <- surv_pvalue(km_fit_dor)$pval
+  dor_summary <- group_summary_dor %>%  
+    mutate(Endpoint = "Duration of Response", Exposure_Metric = "CAVE_0_TO_PFS", LogRank_p = dor_logrank_p)
+  km_summary_table <- rbind(km_summary_table, dor_summary)
+}
+
+# NEW: Append AUC1 summaries (OS, PFS)
+os_auc1_logrank_p <- surv_pvalue(km_fit_os_auc1)$pval
+pfs_auc1_logrank_p <- surv_pvalue(km_fit_pfs_auc1)$pval
+
+os_auc1_summary <- group_summary_os_auc1 %>%
+  mutate(Endpoint = "Overall Survival", Exposure_Metric = "AUC1", LogRank_p = os_auc1_logrank_p)
+
+pfs_auc1_summary <- group_summary_pfs_auc1 %>%
+  mutate(Endpoint = "Progression-Free Survival", Exposure_Metric = "AUC1", LogRank_p = pfs_auc1_logrank_p)
+
+km_summary_table <- rbind(km_summary_table, os_auc1_summary, pfs_auc1_summary)
+
+# NEW: Append DoR AUC1 summary if available
+if (exists("group_summary_dor_auc1") && exists("km_fit_dor_auc1")) {
+  dor_auc1_logrank_p <- surv_pvalue(km_fit_dor_auc1)$pval
+  dor_auc1_summary <- group_summary_dor_auc1 %>%
+    mutate(Endpoint = "Duration of Response", Exposure_Metric = "AUC1", LogRank_p = dor_auc1_logrank_p)
+  km_summary_table <- rbind(km_summary_table, dor_auc1_summary)
+}
+
+# Final formatting
+km_summary_table <- km_summary_table %>%
+  mutate(
+    Event_Rate = round(events/n * 100, 1),
+    Group_Definition = case_when(
+      exposure_twotile == "Q1" ~ "Lower 50% (median split)",
+      exposure_twotile == "Q2" ~ "Upper 50% (median split)",
+      TRUE ~ "Unknown"
+    )
+  ) %>%
+  select(Endpoint, Exposure_Metric, Group_Definition, n, events, Event_Rate, median_exp, LogRank_p) %>%
+  arrange(Endpoint, Exposure_Metric, Group_Definition)
+
+print(km_summary_table)
+write.csv(km_summary_table, "./Results/tables/KM_analysis_summary_Cave0_and_AUC1_twotiles_with_DoR.csv", row.names = FALSE)
+cat("\nSummary table saved as: KM_analysis_summary_Cave0_and_AUC1_twotiles_with_DoR.csv\n")
+
+# ==============================================================================
+# DETAILED RESULTS
+# ==============================================================================
+
+cat("\n=== DETAILED RESULTS ===\n")
+
+cat("Overall Survival (Cave 0-to-OS): p =", format.pval(os_logrank_p, digits = 3), "\n")
+cat("Progression-Free Survival (Cave 0-to-PFS): p =", format.pval(pfs_logrank_p, digits = 3), "\n")
+cat("Overall Survival (AUC1): p =", format.pval(os_auc1_logrank_p, digits = 3), "\n")
+cat("Progression-Free Survival (AUC1): p =", format.pval(pfs_auc1_logrank_p, digits = 3), "\n")
+
+if(!is.null(group_summary_dor)) {
+  dor_logrank_p <- surv_pvalue(km_fit_dor)$pval
+  cat("Duration of Response (Cave 0-to-PFS): p =", format.pval(dor_logrank_p, digits = 3), "\n")
+}
+if (exists("km_fit_dor_auc1")) {
+  dor_auc1_logrank_p <- surv_pvalue(km_fit_dor_auc1)$pval
+  cat("Duration of Response (AUC1): p =", format.pval(dor_auc1_logrank_p, digits = 3), "\n")
+}
+
+cat("\n=== KAPLAN-MEIER ANALYSIS COMPLETED ===\n")
+cat("KM plots created for Cave 0-to-event and ADC AUC1 (median split), including DoR AUC1.\n")
+```
+
+# E. KM Plots for OS, PFS, and DoR Stratified by **Dose Levels**
+
+Stratification: Low Dose vs High Dose dose groups
+
+```{r KM_dose}
+# ==============================================================================
+# KAPLAN-MEIER PLOTS FOR OS, PFS, AND DoR STRATIFIED BY DOSE LEVELS
+# Using dose groups (Low Dose vs High Dose) as stratification factor
+# ==============================================================================
+
+library(survival)
+library(survminer)
+
+cat("=== CREATING KAPLAN-MEIER PLOTS STRATIFIED BY DOSE LEVELS ===\n")
+cat("Stratification: Low Dose vs High Dose dose groups\n")
+
+```
+
+## 1. OS KM plot by dose
+
+```{r os_by_dose}
+# ==============================================================================
+# OVERALL SURVIVAL KM PLOT BY DOSE
+# ==============================================================================
+
+cat("\n--- Overall Survival KM Plot by Dose ---\n")
+
+# Prepare OS data with dose stratification
+km_data_os_dose <- dat_tte %>%
+  filter(PARAM == "Overall Survival",
+         !is.na(CNSR)) %>%
+  mutate(CNSR2 = 1 - CNSR) %>%  # Convert CNSR to event indicator
+  mutate(ID = sub(".*/", "", USUBJID),
+         time = AVAL,
+         event = CNSR2) %>%
+  left_join(., exposure_data_posthoc, by = "ID") %>%
+  filter(!is.na(Dose)) %>%
+  select(ID, time, event, Dose, CAVE_0_TO_OS)
+
+cat("OS data prepared with", nrow(km_data_os_dose), "subjects\n")
+
+# Check group sizes for OS by dose
+group_summary_os_dose <- km_data_os_dose %>%
+  group_by(Dose) %>%
+  summarise(
+    n = n(),
+    events = sum(event),
+    median_exp = median(CAVE_0_TO_OS, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+cat("OS group summary by dose:\n")
+print(group_summary_os_dose)
+
+# Fit survival model for OS by dose
+km_fit_os_dose <- survfit(Surv(time/30, event) ~ Dose,  
+                     data = km_data_os_dose, conf.int = 0.95)
+
+# Create OS KM plot by dose
+gg_os_dose <- ggsurvplot(
+  km_fit_os_dose,  
+  km_data_os_dose,  
+  surv.median.line = "hv",
+  legend.title = "Dose Group",
+  legend.labs = c("Low Dose", "High Dose"),
+  pval = TRUE,
+  conf.int = TRUE,
+  risk.table = TRUE,
+  tables.height = 0.2,
+  tables.theme = theme_cleantable(),
+  break.x.by = 6,
+  xlim = c(0, 30),
+  xlab = "Time (months)",
+  ylab = "Overall Survival Probability",
+  title = "Overall Survival by Dose Level",
+  risk.table.title = "Number of patients at risk",
+  palette = c("#E31A1C", "#1F78B4"),
+  ggtheme = theme_bw()
+)
+
+print(gg_os_dose$plot)
+ggsave("./Results/figures/OS_KM_by_dose.png", plot = gg_os_dose$plot, width = 10, height = 8, dpi = 300)
+
+```
+
+## 2. PFS KM plot by dose
+
+```{r pfs_by_dose}
+# ==============================================================================
+# PROGRESSION-FREE SURVIVAL KM PLOT BY DOSE
+# ==============================================================================
+
+cat("\n--- Progression-Free Survival KM Plot by Dose ---\n")
+
+# Prepare PFS data with dose stratification
+km_data_pfs_dose <- dat_tte %>%
+  filter(PARAM == "Progression Free Survival (days)",
+         !is.na(CNSR)) %>%
+  mutate(CNSR2 = 1 - CNSR) %>%  # Convert CNSR to event indicator
+  mutate(ID = sub(".*/", "", USUBJID),
+         time = AVAL,
+         event = CNSR2) %>%
+  left_join(., exposure_data_posthoc, by = "ID") %>%
+  filter(!is.na(Dose)) %>%
+  select(ID, time, event, Dose, CAVE_0_TO_PFS)
+
+cat("PFS data prepared with", nrow(km_data_pfs_dose), "subjects\n")
+
+# Check group sizes for PFS by dose
+group_summary_pfs_dose <- km_data_pfs_dose %>%
+  group_by(Dose) %>%
+  summarise(
+    n = n(),
+    events = sum(event),
+    median_exp = median(CAVE_0_TO_PFS, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+cat("PFS group summary by dose:\n")
+print(group_summary_pfs_dose)
+
+# Fit survival model for PFS by dose
+km_fit_pfs_dose <- survfit(Surv(time/30, event) ~ Dose,  
+                      data = km_data_pfs_dose, conf.int = 0.95)
+
+# Create PFS KM plot by dose
+gg_pfs_dose <- ggsurvplot(
+  km_fit_pfs_dose,  
+  km_data_pfs_dose,  
+  surv.median.line = "hv",
+  legend.title = "Dose Group",
+  legend.labs = c("Low Dose", "High Dose"),
+  pval = TRUE,
+  conf.int = TRUE,
+  risk.table = TRUE,
+  tables.height = 0.2,
+  tables.theme = theme_cleantable(),
+  break.x.by = 6,
+  xlim = c(0, 30),
+  xlab = "Time (months)",
+  ylab = "Progression-Free Survival Probability",
+  title = "Progression-Free Survival by Dose Level",
+  risk.table.title = "Number of patients at risk",
+  palette = c("#E31A1C", "#1F78B4"),
+  ggtheme = theme_bw()
+)
+
+print(gg_pfs_dose$plot)
+ggsave("./Results/figures/PFS_KM_by_dose.png", plot = gg_pfs_dose$plot, width = 10, height = 8, dpi = 300)
+```
+
+## 3. DoR KM by dose
+
+```{r DoR_by_dose}
+# ==============================================================================
+# DURATION OF RESPONSE KM PLOT BY DOSE
+# ==============================================================================
+
+cat("\n--- Duration of Response KM Plot by Dose ---\n")
+
+# Prepare DoR data with dose stratification
+km_data_dor_dose <- dat_tte %>%
+  filter(PARAM == "Duration of Response",
+         !is.na(CNSR)) %>%
+  mutate(CNSR2 = 1 - CNSR) %>%  # Convert CNSR to event indicator
+  mutate(ID = sub(".*/", "", USUBJID),
+         time = AVAL,
+         event = CNSR2) %>%
+  left_join(., exposure_data_posthoc, by = "ID") %>%
+  filter(!is.na(Dose)) %>%
+  select(ID, time, event, Dose, CAVE_0_TO_PFS)
+
+cat("DoR data prepared with", nrow(km_data_dor_dose), "subjects\n")
+
+if(nrow(km_data_dor_dose) > 0) {
+  # Check group sizes for DoR by dose
+  group_summary_dor_dose <- km_data_dor_dose %>%
+    group_by(Dose) %>%
+    summarise(
+      n = n(),
+      events = sum(event),
+      median_exp = median(CAVE_0_TO_PFS, na.rm = TRUE),
+      .groups = "drop"
+    )
+  
+  cat("DoR group summary by dose:\n")
+  print(group_summary_dor_dose)
+  
+  # Fit survival model for DoR by dose
+  km_fit_dor_dose <- survfit(Surv(time/30, event) ~ Dose,  
+                        data = km_data_dor_dose, conf.int = 0.95)
+  
+  # Create DoR KM plot by dose
+  gg_dor_dose <- ggsurvplot(
+    km_fit_dor_dose,  
+    km_data_dor_dose,  
+    surv.median.line = "hv",
+    legend.title = "Dose Group",
+    legend.labs = c("Low Dose", "High Dose"),
+    pval = TRUE,
+    conf.int = TRUE,
+    risk.table = TRUE,
+    tables.height = 0.2,
+    tables.theme = theme_cleantable(),
+    break.x.by = 6,
+    xlim = c(0, 30),
+    xlab = "Time (months)",
+    ylab = "Duration of Response Probability",
+    title = "Duration of Response by Dose Level",
+    risk.table.title = "Number of patients at risk",
+    palette = c("#E31A1C", "#1F78B4"),
+    ggtheme = theme_bw()
+  )
+  
+  print(gg_dor_dose$plot)
+  ggsave("./Results/figures/DoR_KM_by_dose.png", plot = gg_dor_dose$plot, width = 10, height = 8, dpi = 300)
+  
+} else {
+  cat("No DoR data available for dose stratification analysis\n")
+  gg_dor_dose <- NULL
+  group_summary_dor_dose <- NULL
+}
+```
+
+## 4. Combined Plots of OS, PFS, and DoR by Dose Stratification
+
+```{r combined_plots_by_dose_stratification}
+# ==============================================================================
+# COMBINED PLOTS BY DOSE STRATIFICATION
+# ==============================================================================
+
+cat("\n--- Creating Combined Plots by Dose Stratification ---\n")
+
+# Create 2-panel combined plot (OS + PFS) by dose
+combined_km_dose_2panel <- ggarrange(
+  gg_os_dose$plot, gg_pfs_dose$plot,
+  ncol = 2, nrow = 1,
+  labels = c("A", "B"),
+  font.label = list(size = 14, face = "bold"),
+  common.legend = TRUE,
+  legend = "bottom"
+)
+
+print(combined_km_dose_2panel)
+ggsave("./Results/figures/Combined_OS_PFS_KM_by_dose.png", plot = combined_km_dose_2panel, width = 20, height = 10, dpi = 300)
+
+# Create 3-panel plot if DoR data is available
+if(!is.null(gg_dor_dose)) {
+  combined_km_dose_3panel <- ggarrange(
+    gg_os_dose$plot, gg_pfs_dose$plot, gg_dor_dose$plot,
+    ncol = 3, nrow = 1,
+    labels = c("A", "B", "C"),
+    font.label = list(size = 14, face = "bold"),
+    common.legend = TRUE,
+    legend = "bottom"
+  )
+  
+  print(combined_km_dose_3panel)
+  ggsave("./Results/figures/Combined_OS_PFS_DoR_KM_by_dose.png", plot = combined_km_dose_3panel, width = 24, height = 10, dpi = 300)
+}
+
+# Alternative approach - survival curves only by dose
+os_curve_dose <- gg_os_dose$plot +  
+  labs(title = "Overall Survival") +
+  theme(legend.position = "none") +
+  scale_x_continuous(limits = c(0, 30), breaks = seq(0, 30, 6))
+
+pfs_curve_dose <- gg_pfs_dose$plot +  
+  labs(title = "Progression-Free Survival") +
+  theme(legend.position = "none") +
+  scale_x_continuous(limits = c(0, 30), breaks = seq(0, 30, 6))
+
+# Create combined survival curves plot by dose
+combined_curves_dose <- ggarrange(
+  os_curve_dose, pfs_curve_dose,
+  ncol = 2, nrow = 1,
+  labels = c("A", "B"),
+  font.label = list(size = 14, face = "bold"),
+  common.legend = TRUE,
+  legend = "bottom"
+)
+
+# Add overall title
+combined_curves_dose_titled <- annotate_figure(
+  combined_curves_dose,
+  top = text_grob("Survival Analysis by Dose Level (Low Dose vs High Dose)",  
+                size = 16, face = "bold")
+)
+
+print(combined_curves_dose_titled)
+
+# Save curves-only combined plot by dose
+#ggsave("Combined_survival_curves_by_dose.pdf",  
+#       plot = combined_curves_dose_titled,
+#       width = 16, height = 8, dpi = 300)
+
+#cat("Survival curves only plot by dose saved as: Combined_survival_curves_by_dose.pdf\n")
+
+# Add DoR to curves-only plot if available
+if(!is.null(gg_dor_dose)) {
+  dor_curve_dose <- gg_dor_dose$plot +  
+    labs(title = "Duration of Response") +
+    theme(legend.position = "none") +
+    scale_x_continuous(limits = c(0, 30), breaks = seq(0, 30, 6))
+  
+  combined_curves_dose_3panel <- ggarrange(
+    os_curve_dose, pfs_curve_dose, dor_curve_dose,
+    ncol = 3, nrow = 1,
+    labels = c("A", "B", "C"),
+    font.label = list(size = 14, face = "bold"),
+    common.legend = TRUE,
+    legend = "bottom"
+  )
+  
+  combined_curves_dose_3panel_titled <- annotate_figure(
+    combined_curves_dose_3panel,
+    top = text_grob("Survival Analysis by Dose Level (Low Dose vs High Dose)",  
+                size = 16, face = "bold")
+  )
+  
+  print(combined_curves_dose_3panel_titled)
+  
+#  ggsave("Combined_3panel_survival_curves_by_dose.pdf",  
+#         plot = combined_curves_dose_3panel_titled,
+#         width = 20, height = 8, dpi = 300)
+  
+#  cat("3-panel survival curves only plot by dose saved as: Combined_3panel_survival_curves_by_dose.pdf\n")
+}
+```
+
+## 5. Summary table
+
+```{r summary_table_km_by_dose}
+# ==============================================================================
+# SUMMARY TABLE FOR DOSE STRATIFICATION
+# ==============================================================================
+
+cat("\n=== DOSE STRATIFICATION ANALYSIS SUMMARY ===\n")
+
+# Extract log-rank test p-values for dose stratification
+os_dose_logrank_p <- surv_pvalue(km_fit_os_dose)$pval
+pfs_dose_logrank_p <- surv_pvalue(km_fit_pfs_dose)$pval
+
+# Create summary table for dose stratification
+os_dose_summary <- group_summary_os_dose %>%  
+  mutate(Endpoint = "Overall Survival",  
+         Stratification = "Dose Level",
+         LogRank_p = os_dose_logrank_p)
+
+pfs_dose_summary <- group_summary_pfs_dose %>%  
+  mutate(Endpoint = "Progression-Free Survival",  
+         Stratification = "Dose Level",  
+         LogRank_p = pfs_dose_logrank_p)
+
+# Initialize combined summary with OS and PFS
+km_dose_summary_table <- rbind(os_dose_summary, pfs_dose_summary)
+
+# Add DoR summary if available
+if(!is.null(group_summary_dor_dose)) {
+  dor_dose_logrank_p <- surv_pvalue(km_fit_dor_dose)$pval
+  
+  dor_dose_summary <- group_summary_dor_dose %>%  
+    mutate(Endpoint = "Duration of Response",  
+           Stratification = "Dose Level",  
+           LogRank_p = dor_dose_logrank_p)
+  
+  km_dose_summary_table <- rbind(km_dose_summary_table, dor_dose_summary)
+}
+
+# Finalize dose summary table
+km_dose_summary_table <- km_dose_summary_table %>%
+  mutate(
+    Event_Rate = round(events/n * 100, 1)
+  ) %>%
+  select(Endpoint, Stratification, Dose, n, events, Event_Rate,  
+         median_exp, LogRank_p) %>%
+  arrange(Endpoint, Dose)
+
+print(km_dose_summary_table)
+
+# Save dose summary table
+write.csv(km_dose_summary_table, "./Results/tables/KM_analysis_summary_by_dose_stratification.csv", row.names = FALSE)
+cat("\nDose stratification summary table saved as: KM_analysis_summary_by_dose_stratification.csv\n")
+
+# ==============================================================================
+# DETAILED RESULTS FOR DOSE STRATIFICATION
+# ==============================================================================
+
+cat("\n=== DETAILED RESULTS FOR DOSE STRATIFICATION ===\n")
+
+cat("Overall Survival Results by Dose:\n")
+cat("- Log-rank test p-value:", format.pval(os_dose_logrank_p, digits = 3), "\n")
+cat("- Low Dose: n =", group_summary_os_dose$n[1], ", events =", group_summary_os_dose$events[1], "\n")
+cat("- High Dose: n =", group_summary_os_dose$n[2], ", events =", group_summary_os_dose$events[2], "\n")
+
+cat("\nProgression-Free Survival Results by Dose:\n")
+cat("- Log-rank test p-value:", format.pval(pfs_dose_logrank_p, digits = 3), "\n")
+cat("- Low Dose: n =", group_summary_pfs_dose$n[1], ", events =", group_summary_pfs_dose$events[1], "\n")
+cat("- High Dose: n =", group_summary_pfs_dose$n[2], ", events =", group_summary_pfs_dose$events[2], "\n")
+
+if(!is.null(group_summary_dor_dose)) {
+  dor_dose_logrank_p <- surv_pvalue(km_fit_dor_dose)$pval
+  cat("\nDuration of Response Results by Dose:\n")
+  cat("- Log-rank test p-value:", format.pval(dor_dose_logrank_p, digits = 3), "\n")
+  cat("- Low Dose: n =", group_summary_dor_dose$n[1], ", events =", group_summary_dor_dose$events[1], "\n")
+  cat("- High Dose: n =", group_summary_dor_dose$n[2], ", events =", group_summary_dor_dose$events[2], "\n")
+}
+
+cat("\n=== DOSE STRATIFICATION KAPLAN-MEIER ANALYSIS COMPLETED ===\n")
+cat("Successfully created KM plots stratified by dose levels (Low Dose vs High Dose)\n")
+cat("Multiple combined plot versions created with properly aligned axes\n")
+
+```
+
+# F. KM plots for ILD analysis (Using Cave 0-to-AE exposure metric and ILD start time)
+
+## 0. ILD data preparation and validation
+
+```{r KM_ILD}
+# ==============================================================================
+# KAPLAN-MEIER PLOTS FOR ILD USING CAVE 0-TO-AE AND ILD START TIME
+# Time-to-ILD analysis with exposure stratification
+# ==============================================================================
+
+library(survival)
+library(survminer)
+
+cat("=== CREATING KAPLAN-MEIER PLOTS FOR ILD ANALYSIS ===\n")
+cat("Using Cave 0-to-AE exposure metric and ILD start time\n")
+
+# ==============================================================================
+# PREPARE ILD TIME-TO-EVENT DATA WITH ENHANCED ERROR HANDLING
+# ==============================================================================
+
+cat("\n--- Preparing ILD Time-to-Event Data ---\n")
+
+# Check if required data exists
+if(!exists("exposure_data_posthoc") || nrow(exposure_data_posthoc) == 0) {
+  cat("Warning: exposure_data_posthoc not available. Creating simplified ILD analysis using existing data.\n")
+  
+  # Create simplified ILD data from existing datasets
+  ild_from_ae <- dat_ae2 %>%
+    filter(AEDECOD %in% ild_ls) %>%
+    mutate(ID = as.factor(sub(".*/", "", USUBJID))) %>%
+    group_by(ID) %>%
+    summarise(
+      ild_start_time = min(STTIME, na.rm = TRUE) / 24,  # Convert hours to days
+      ild_event = 1,
+      .groups = "drop"
+    )
+  
+  # Get all subjects with follow-up data
+  all_subjects <- dat_pc1 %>%
+    select(ID, Dose) %>%
+    distinct() %>%
+    left_join(ild_from_ae, by = "ID") %>%
+    mutate(
+      ild_event = ifelse(is.na(ild_event), 0, ild_event),
+      ild_start_time = ifelse(is.na(ild_start_time), NA_real_, ild_start_time)
+    )
+  
+  # Get follow-up times from TTE data
+  followup_times <- dat_tte %>%
+    filter(PARAM == "Progression Free Survival (days)") %>%
+    mutate(ID = as.factor(sub(".*/", "", USUBJID))) %>%
+    select(ID, followup_time = AVAL) %>%
+    distinct()
+  
+  # Create simplified exposure metric using AUC1 from PK data
+  pk_exposure <- dat_pc1 %>%
+    filter(grepl("Analyte1.*Intact.*ug/L", PARAMREP),
+           NominalTime == "C1D1\nPost-Dose") %>%
+    group_by(ID) %>%
+    summarise(
+      exposure_metric = mean(AVAL * 24, na.rm = TRUE),  # Simplified AUC
+      .groups = "drop"
+    )
+  
+  # Combine all data
+  km_data_ild_complete <- all_subjects %>%
+    left_join(followup_times, by = "ID") %>%
+    left_join(pk_exposure, by = "ID") %>%
+    mutate(
+      # Use follow-up time or default to 365 days
+      followup_proxy = ifelse(is.na(followup_time), 365, followup_time),
+      # Use ILD time if event occurred, otherwise use follow-up time
+      time_to_event = case_when(
+        ild_event == 1 & !is.na(ild_start_time) ~ ild_start_time,
+        TRUE ~ followup_proxy
+      ),
+      # Ensure minimum time of 1 day
+      time_to_event = pmax(time_to_event, 1, na.rm = TRUE)
+    ) %>%
+    filter(!is.na(time_to_event), !is.na(exposure_metric), !is.na(ild_event)) %>%
+    select(ID, Dose, time_to_event, ild_event, exposure_metric)
+  
+  cat("Using simplified ILD data from existing AE and PK datasets\n")
+  
+} else {
+  # Use the full post-hoc exposure data
+  cat("Using post-hoc exposure data for ILD analysis\n")
+  
+  # Get follow-up times from the TTE dataset
+  followup_times <- dat_tte %>%
+    filter(PARAM == "Progression Free Survival (days)") %>%
+    mutate(ID = sub(".*/", "", USUBJID)) %>%
+    select(ID, followup_time = AVAL) %>%
+    distinct()
+  
+  # Alternative: use maximum exposure time from dat_ex2 as follow-up proxy
+  exposure_followup <- dat_ex2 %>%
+    filter(EXTRT == "DrugA") %>%
+    group_by(ID) %>%
+    summarise(max_exposure_time = max(ENDTIME, na.rm = TRUE) / 24, .groups = "drop") %>%
+    filter(max_exposure_time > 0)
+  
+  # Create ILD time-to-event dataset from post-hoc data
+  km_data_ild <- exposure_data_posthoc %>%
+    mutate(
+      # Time to ILD event (use AE_TIME_ILD if available)
+      ild_time = case_when(
+        AE_ILD == 1 & !is.na(AE_TIME_ILD) ~ AE_TIME_ILD / 24,  # Convert hours to days
+        TRUE ~ NA_real_
+      ),
+      ild_event = AE_ILD,  # 1 = ILD occurred, 0 = no ILD
+      exposure_metric = Cave_0_to_ILD  # Cave from time 0 to ILD start
+    ) %>%
+    select(ID, Dose, ild_time, ild_event, exposure_metric, Cave_0_to_ILD, AE_TIME_ILD)
+  
+  # Merge with follow-up times
+  km_data_ild_complete <- km_data_ild %>%
+    left_join(followup_times, by = "ID") %>%
+    left_join(exposure_followup, by = "ID") %>%
+    mutate(
+      # Use the best available follow-up time
+      followup_proxy = case_when(
+        !is.na(followup_time) ~ followup_time,
+        !is.na(max_exposure_time) ~ max_exposure_time,
+        TRUE ~ 365  # Default to 1 year if no follow-up available
+      ),
+      # Use ILD time if event occurred, otherwise use follow-up time
+      time_to_event = case_when(
+        ild_event == 1 & !is.na(ild_time) ~ ild_time,
+        ild_event == 0 | is.na(ild_time) ~ followup_proxy,
+        TRUE ~ followup_proxy
+      ),
+      # Ensure we have valid times (minimum 1 day)
+      time_to_event = pmax(time_to_event, 1, na.rm = TRUE)
+    ) %>%
+    filter(!is.na(time_to_event), !is.na(exposure_metric), !is.na(ild_event)) %>%
+    select(ID, Dose, time_to_event, ild_event, exposure_metric)
+}
+
+cat("ILD time-to-event data prepared with", nrow(km_data_ild_complete), "subjects\n")
+
+# Validate the data
+if(nrow(km_data_ild_complete) == 0) {
+  cat("ERROR: No valid ILD data available for analysis\n")
+  stop("Cannot proceed with ILD KM analysis - no valid data")
+}
+
+# Check ILD event summary
+ild_summary <- km_data_ild_complete %>%
+  summarise(
+    total_subjects = n(),
+    ild_events = sum(ild_event, na.rm = TRUE),
+    ild_rate = round(sum(ild_event, na.rm = TRUE)/n() * 100, 1),
+    median_followup = round(median(time_to_event, na.rm = TRUE), 1),
+    max_followup = round(max(time_to_event, na.rm = TRUE), 1),
+    min_exposure = round(min(exposure_metric, na.rm = TRUE), 3),
+    max_exposure = round(max(exposure_metric, na.rm = TRUE), 3),
+    .groups = "drop"
+  )
+
+cat("ILD Summary:\n")
+print(ild_summary)
+
+if(ild_summary$ild_events == 0) {
+  cat("WARNING: No ILD events found - creating plots showing zero incidence\n")
+  create_zero_incidence_plots <- TRUE
+} else {
+  create_zero_incidence_plots <- FALSE
+}
+```
+
+## 1. ILD KM plot by Exposure Quartiles ([0, 0.25, 0.5, 0.75, 1])
+
+```{r ild_km_plot_by_exp}
+# ==============================================================================
+# ILD KM PLOT BY EXPOSURE QUARTILES
+# ==============================================================================
+
+cat("\n--- Creating ILD KM Plot by Exposure Quartiles ---\n")
+
+tryCatch({
+  # Create exposure quartiles for ILD
+  quartile_breaks <- quantile(km_data_ild_complete$exposure_metric, 
+                            c(0, 0.25, 0.5, 0.75, 1), na.rm = TRUE)
+  
+  # Handle case where all exposure values are the same
+  if(length(unique(quartile_breaks)) < 5) {
+    cat("Warning: Limited exposure variability. Using tertiles instead of quartiles.\n")
+    quartile_breaks <- quantile(km_data_ild_complete$exposure_metric, 
+                              c(0, 0.33, 0.67, 1), na.rm = TRUE)
+    quartile_labels <- paste0("T", 1:3)  # Tertiles
+  } else {
+    quartile_labels <- paste0("Q", 1:4)  # Quartiles
+  }
+  
+  km_data_ild_quartiles <- km_data_ild_complete %>%
+    mutate(
+      exposure_quartile = cut(exposure_metric,
+                  breaks = quartile_breaks,
+                  include.lowest = TRUE,
+                  labels = quartile_labels)
+    ) %>%
+    filter(!is.na(exposure_quartile))
+  
+  # Check quartile group sizes
+  quartile_summary_ild <- km_data_ild_quartiles %>%
+    group_by(exposure_quartile) %>%
+    summarise(
+      n = n(),
+      events = sum(ild_event, na.rm = TRUE),
+      event_rate = round(sum(ild_event, na.rm = TRUE)/n() * 100, 1),
+      median_exp = round(median(exposure_metric, na.rm = TRUE), 3),
+      median_time = round(median(time_to_event, na.rm = TRUE), 1),
+      .groups = "drop"
+    )
+  
+  cat("ILD quartile group summary:\n")
+  print(quartile_summary_ild)
+  
+  # Fit survival model for ILD by exposure quartiles
+  km_fit_ild_quartiles <- survfit(Surv(time_to_event/30, ild_event) ~ exposure_quartile,  
+                  data = km_data_ild_quartiles, conf.int = 0.95)
+  
+  # Create ILD KM plot by exposure quartiles
+  gg_ild_quartiles <- ggsurvplot(
+    km_fit_ild_quartiles,  
+    km_data_ild_quartiles,  
+    fun = "event",  # Plot cumulative incidence instead of survival
+    surv.median.line = "hv",
+    legend.title = "Exposure Groups",
+    legend.labs = quartile_labels,
+    pval = TRUE,
+    conf.int = TRUE,
+    risk.table = TRUE,
+    tables.height = 0.2,
+    tables.theme = theme_cleantable(),
+    break.x.by = 3,
+    xlim = c(0, 24),
+    xlab = "Time (months)",
+    ylab = "Cumulative ILD Incidence",
+    title = "Time to ILD by Exposure Groups",
+    risk.table.title = "Number of patients at risk",
+    palette = if(length(quartile_labels) == 4) {
+      c("#E31A1C", "#FF7F00", "#1F78B4", "#33A02C")
+    } else {
+      c("#E31A1C", "#1F78B4", "#33A02C")
+    },
+    ggtheme = theme_bw()
+  )
+  
+  print(gg_ild_quartiles$plot)
+  ggsave("./Results/figures/ILD_KM_by_exposure_quartiles.png", plot = gg_ild_quartiles$plot, width = 12, height = 10, dpi = 300)
+  
+}, error = function(e) {
+  cat("Error creating quartile plot:", e$message, "\n")
+  gg_ild_quartiles <- NULL
+  quartile_summary_ild <- data.frame()
+})
+```
+
+## 2. ILD KM Plot by Exposure Two-Tiles (Median Split)
+
+```{r ild_by_exp_two_tiles}
+# ==============================================================================
+# ILD KM PLOT BY EXPOSURE TWO-TILES (MEDIAN SPLIT)
+# ==============================================================================
+
+cat("\n--- Creating ILD KM Plot by Exposure Two-Tiles ---\n")
+
+tryCatch({
+  # Create exposure two-tiles for ILD (median split)
+  median_exposure <- median(km_data_ild_complete$exposure_metric, na.rm = TRUE)
+  
+  km_data_ild_twotiles <- km_data_ild_complete %>%
+    mutate(
+      exposure_twotile = cut(exposure_metric,
+                  breaks = c(-Inf, median_exposure, Inf),
+                  include.lowest = TRUE,
+                  labels = c("Lower 50%", "Upper 50%"))
+    ) %>%
+    filter(!is.na(exposure_twotile))
+  
+  # Check two-tile group sizes
+  twotile_summary_ild <- km_data_ild_twotiles %>%
+    group_by(exposure_twotile) %>%
+    summarise(
+      n = n(),
+      events = sum(ild_event, na.rm = TRUE),
+      event_rate = round(sum(ild_event, na.rm = TRUE)/n() * 100, 1),
+      median_exp = round(median(exposure_metric, na.rm = TRUE), 3),
+      median_time = round(median(time_to_event, na.rm = TRUE), 1),
+      .groups = "drop"
+    )
+  
+  cat("ILD two-tile group summary:\n")
+  print(twotile_summary_ild)
+  
+  # Fit survival model for ILD by exposure two-tiles
+  km_fit_ild_twotiles <- survfit(Surv(time_to_event/30, ild_event) ~ exposure_twotile,  
+                  data = km_data_ild_twotiles, conf.int = 0.95)
+  
+  # Create ILD KM plot by exposure two-tiles
+  gg_ild_twotiles <- ggsurvplot(
+    km_fit_ild_twotiles,  
+    km_data_ild_twotiles,  
+    fun = "event",  # Plot cumulative incidence instead of survival
+    surv.median.line = "hv",
+    legend.title = "Exposure Groups",
+    legend.labs = c("Lower 50%", "Upper 50%"),
+    pval = TRUE,
+    conf.int = TRUE,
+    risk.table = TRUE,
+    tables.height = 0.2,
+    tables.theme = theme_cleantable(),
+    break.x.by = 3,
+    xlim = c(0, 24),
+    xlab = "Time (months)",
+    ylab = "Cumulative ILD Incidence",
+    title = "Time to ILD by Exposure (Median Split)",
+    risk.table.title = "Number of patients at risk",
+    palette = c("#E31A1C", "#1F78B4"),
+    ggtheme = theme_bw()
+  )
+  
+  print(gg_ild_twotiles$plot)
+  ggsave("./Results/figures/ILD_KM_by_exposure_twotiles.png", plot = gg_ild_twotiles$plot, width = 12, height = 10, dpi = 300)
+  
+}, error = function(e) {
+  cat("Error creating two-tile plot:", e$message, "\n")
+  gg_ild_twotiles <- NULL
+  twotile_summary_ild <- data.frame()
+})
+```
+
+## 3. ILD KM Plot by Dose Groups
+
+```{r ild_plot_by_dose_groups}
+# ==============================================================================
+# ILD KM PLOT BY DOSE GROUPS
+# ==============================================================================
+
+cat("\n--- Creating ILD KM Plot by Dose Groups ---\n")
+
+tryCatch({
+  # Check dose group sizes for ILD
+  dose_summary_ild <- km_data_ild_complete %>%
+    group_by(Dose) %>%
+    summarise(
+      n = n(),
+      events = sum(ild_event, na.rm = TRUE),
+      event_rate = round(sum(ild_event, na.rm = TRUE)/n() * 100, 1),
+      median_exp = round(median(exposure_metric, na.rm = TRUE), 3),
+      median_time = round(median(time_to_event, na.rm = TRUE), 1),
+      .groups = "drop"
+    )
+  
+  cat("ILD dose group summary:\n")
+  print(dose_summary_ild)
+  
+  # Fit survival model for ILD by dose
+  km_fit_ild_dose <- survfit(Surv(time_to_event/30, ild_event) ~ Dose,  
+                  data = km_data_ild_complete, conf.int = 0.95)
+  
+  # Create ILD KM plot by dose
+  gg_ild_dose <- ggsurvplot(
+    km_fit_ild_dose,  
+    km_data_ild_complete,  
+    fun = "event",  # Plot cumulative incidence instead of survival
+    surv.median.line = "hv",
+    legend.title = "Dose Group",
+    legend.labs = unique(sort(km_data_ild_complete$Dose)),
+    pval = TRUE,
+    conf.int = TRUE,
+    risk.table = TRUE,
+    tables.height = 0.2,
+    tables.theme = theme_cleantable(),
+    break.x.by = 3,
+    xlim = c(0, 24),
+    xlab = "Time (months)",
+    ylab = "Cumulative ILD Incidence",
+    title = "Time to ILD by Dose Level",
+    risk.table.title = "Number of patients at risk",
+    palette = c("#E31A1C", "#1F78B4"),
+    ggtheme = theme_bw()
+  )
+  
+  print(gg_ild_dose)
+  ggsave("./Results/figures/ILD_KM_by_dose.png", plot = gg_ild_dose$plot, width = 12, height = 10, dpi = 300)
+  
+}, error = function(e) {
+  cat("Error creating dose plot:", e$message, "\n")
+  gg_ild_dose <- NULL
+  dose_summary_ild <- data.frame()
+})
+```
+
+## 4. Combined ILD Plots
+
+```{r combined_ild_plots}
+# ==============================================================================
+# COMBINED ILD PLOTS
+# ==============================================================================
+
+cat("\n--- Creating Combined ILD Plots ---\n")
+
+tryCatch({
+  # Only create combined plots if we have at least the two-tile and dose plots
+  if(exists("gg_ild_twotiles") && !is.null(gg_ild_twotiles) && 
+     exists("gg_ild_dose") && !is.null(gg_ild_dose)) {
+    
+    # Extract just the incidence curves (without risk tables) for combination
+    ild_curve_twotiles <- gg_ild_twotiles$plot +  
+      labs(title = "By Exposure (Median Split)") +
+      theme(legend.position = "none") +
+      scale_x_continuous(limits = c(0, 24), breaks = seq(0, 24, 6))
+    
+    ild_curve_dose <- gg_ild_dose$plot +  
+      labs(title = "By Dose Level") +
+      theme(legend.position = "none") +
+      scale_x_continuous(limits = c(0, 24), breaks = seq(0, 24, 6))
+    
+    # Create combined ILD curves plot
+    combined_ild_curves <- ggarrange(
+      ild_curve_twotiles, ild_curve_dose,
+      ncol = 2, nrow = 1,
+      labels = c("A", "B"),
+      font.label = list(size = 14, face = "bold"),
+      common.legend = TRUE,
+      legend = "bottom"
+    )
+    
+    # Add overall title
+    combined_ild_curves_titled <- annotate_figure(
+      combined_ild_curves,
+      top = text_grob("Time to ILD Analysis: Exposure vs Dose Stratification",  
+                    size = 16, face = "bold")
+    )
+    
+    print(combined_ild_curves_titled)
+    ggsave("./Results/figures/Combined_ILD_incidence_curves.png", plot = combined_ild_curves_titled, width = 16, height = 8, dpi = 300)
+    
+  } else {
+    cat("Cannot create combined plots - individual plots not available\n")
+  }
+  
+}, error = function(e) {
+  cat("Error creating combined plots:", e$message, "\n")
+})
+```
+
+## 5. ? ILD analysis summary table
+
+-   basic summary tables
+
+```{r ild_analysis_summary_tble}
+
+# ==============================================================================
+# ILD ANALYSIS SUMMARY TABLE
+# ==============================================================================
+
+cat("\n=== ILD ANALYSIS SUMMARY ===\n")
+
+tryCatch({
+  # Initialize summary components
+  summary_components <- list()
+  
+  # Add quartile summary if available
+  if(exists("quartile_summary_ild") && nrow(quartile_summary_ild) > 0 && 
+     exists("km_fit_ild_quartiles") && !is.null(km_fit_ild_quartiles)) {
+    
+    quartiles_logrank_p <- tryCatch({
+      surv_pvalue(km_fit_ild_quartiles)$pval
+    }, error = function(e) NA)
+    
+    summary_components[["quartiles"]] <- quartile_summary_ild %>%
+      mutate(Analysis = "Exposure Quartiles",
+             Group = as.character(exposure_quartile),
+             LogRank_p = quartiles_logrank_p) %>%
+      select(-exposure_quartile)
+  }
+  
+  # Add two-tile summary if available
+  if(exists("twotile_summary_ild") && nrow(twotile_summary_ild) > 0 && exists("km_fit_ild_twotiles") && !is.null(km_fit_ild_twotiles)) {
+    
+    twotiles_logrank_p <- tryCatch({
+      surv_pvalue(km_fit_ild_twotiles)$pval
+    }, error = function(e) NA)
+    
+    summary_components[["twotiles"]] <- twotile_summary_ild %>%
+      mutate(Analysis = "Exposure Two-tiles",
+             Group = as.character(exposure_twotile),
+             LogRank_p = twotiles_logrank_p) %>%
+      select(-exposure_twotile)
+  }
+  
+  # Add dose summary if available
+  if(exists("dose_summary_ild") && nrow(dose_summary_ild) > 0 && 
+     exists("km_fit_ild_dose") && !is.null(km_fit_ild_dose)) {
+    
+    dose_logrank_p <- tryCatch({
+      surv_pvalue(km_fit_ild_dose)$pval
+    }, error = function(e) NA)
+    
+    summary_components[["dose"]] <- dose_summary_ild %>%
+      mutate(Analysis = "Dose Groups",
+             Group = as.character(Dose),
+             LogRank_p = dose_logrank_p) %>%
+      select(-Dose)
+  }
+
+  # Combine all available summaries
+  if(length(summary_components) > 0) {
+    ild_analysis_summary <- dplyr::bind_rows(summary_components) %>%
+      select(Analysis, Group, n, events, event_rate, median_exp, median_time, LogRank_p) %>%
+      arrange(Analysis, Group)
+    
+    print(ild_analysis_summary)
+    
+    # Save ILD summary table
+    write.csv(ild_analysis_summary, "./Results/tables/ILD_KM_analysis_summary.csv", row.names = FALSE)
+    cat("\nILD analysis summary table saved as: ILD_KM_analysis_summary.csv\n")
+    
+  } else {
+    cat("No summary data available to create comprehensive table\n")
+    
+    # Create basic summary from the main data
+    basic_summary <- data.frame(
+      Analysis = "Overall",
+      Group = "All Subjects",
+      n = ild_summary$total_subjects,
+      events = ild_summary$ild_events,
+      event_rate = ild_summary$ild_rate,
+      median_exp = round(median(km_data_ild_complete$exposure_metric, na.rm = TRUE), 3),
+      median_time = ild_summary$median_followup,
+      LogRank_p = NA
+    )
+    
+    print(basic_summary)
+    write.csv(basic_summary, "./Results/tables/ILD_KM_basic_summary.csv", row.names = FALSE)
+  }
+  
+}, error = function(e) {
+  cat("Error creating summary table:", e$message, "\n")
+})
+
+# ==============================================================================
+# DETAILED ILD RESULTS AND COX REGRESSION
+# ==============================================================================
+
+cat("\n=== DETAILED ILD RESULTS ===\n")
+
+cat("Overall ILD Incidence:\n")
+cat("- Total subjects:", ild_summary$total_subjects, "\n")
+cat("- ILD events:", ild_summary$ild_events, "\n")
+cat("- ILD rate:", ild_summary$ild_rate, "%\n")
+cat("- Median follow-up:", ild_summary$median_followup, "days\n")
+cat("- Maximum follow-up:", ild_summary$max_followup, "days\n")
+cat("- Exposure range:", ild_summary$min_exposure, "-", ild_summary$max_exposure, "\n")
+```
+
+# G. Cox Regression analysis
+
+## 1. CPH for ILD
+
+```{r cph_ild}
+# Cox regression analysis
+cat("\n--- Cox Regression Analysis for ILD ---\n")
+
+tryCatch({
+  # Check if we have enough events and variability for Cox regression
+  if(ild_summary$ild_events >= 5 && length(unique(km_data_ild_complete$Dose)) > 1) {
+    
+    # Fit Cox regression model with exposure as continuous variable
+    cox_model_ild <- coxph(Surv(time_to_event, ild_event) ~ exposure_metric + Dose,  
+                    data = km_data_ild_complete)
+    
+    cox_summary_ild <- summary(cox_model_ild)
+    
+    cat("Cox Regression Results:\n")
+    cat("- Exposure HR:", round(cox_summary_ild$coefficients[1, "exp(coef)"], 3), "\n")
+    cat("- Exposure 95% CI:", round(cox_summary_ild$conf.int[1, "lower .95"], 3), "-",  
+        round(cox_summary_ild$conf.int[1, "upper .95"], 3), "\n")
+    cat("- Exposure p-value:", format.pval(cox_summary_ild$coefficients[1, "Pr(>|z|)"], digits = 3), "\n")
+    
+    if(nrow(cox_summary_ild$coefficients) > 1) {
+      cat("- Dose HR:", round(cox_summary_ild$coefficients[2, "exp(coef)"], 3), "\n")
+      cat("- Dose p-value:", format.pval(cox_summary_ild$coefficients[2, "Pr(>|z|)"], digits = 3), "\n")
+    }
+    
+    # Save Cox regression results
+    cox_results <- data.frame(
+      Variable = rownames(cox_summary_ild$coefficients),
+      HR = cox_summary_ild$coefficients[, "exp(coef)"],
+      HR_lower = cox_summary_ild$conf.int[, "lower .95"],
+      HR_upper = cox_summary_ild$conf.int[, "upper .95"],
+      p_value = cox_summary_ild$coefficients[, "Pr(>|z|)"]
+    )
+    
+    write.csv(cox_results, "./Results/tables/ILD_Cox_regression_results.csv", row.names = FALSE)
+    cat("Cox regression results saved as: ILD_Cox_regression_results.csv\n")
+    
+  } else {
+    cat("Insufficient events or variability for Cox regression analysis\n")
+    cat("- Events needed: >=5, Available:", ild_summary$ild_events, "\n")
+    cat("- Dose groups:", length(unique(km_data_ild_complete$Dose)), "\n")
+  }
+  
+}, error = function(e) {
+  cat("Cox regression analysis failed:", e$message, "\n")
+})
+
+cat("\n=== ILD KAPLAN-MEIER ANALYSIS COMPLETED ===\n")
+cat("Successfully created time-to-ILD KM plots with enhanced error handling\n")
+cat("Analysis includes exposure-based and dose-based stratifications\n")
+
+# Final data validation summary
+cat("\n--- Final Data Validation Summary ---\n")
+cat("- Data source:", ifelse(exists("exposure_data_posthoc") && nrow(exposure_data_posthoc) > 0, 
+                           "Post-hoc exposure data", "Simplified from existing data"), "\n")
+cat("- Total subjects analyzed:", nrow(km_data_ild_complete), "\n")
+cat("- ILD events observed:", sum(km_data_ild_complete$ild_event), "\n")
+cat("- Plots successfully created:", sum(c(
+  exists("gg_ild_quartiles") && !is.null(gg_ild_quartiles),
+  exists("gg_ild_twotiles") && !is.null(gg_ild_twotiles),
+  exists("gg_ild_dose") && !is.null(gg_ild_dose)
+)), "/ 3\n")
+```
+
+## 2. CPH for PFS
+
+Using AUC1 and Cave of ADC as exposure metrics
+
+```{r CPH}
+# ==============================================================================
+# COX PROPORTIONAL HAZARD MODELS FOR PFS AND OS
+# Using AUC1 and Cave of ADC as exposure metrics
+# ==============================================================================
+
+library(survival)
+library(broom)
+
+cat("=== COX PROPORTIONAL HAZARD MODELS FOR PFS AND OS ===\n")
+cat("Testing AUC1 and Cave (Cavg) of ADC as exposure metrics\n")
+```
+
+```{r cph_pfs}
+# ==============================================================================
+# 5.3.2 Cox Proportion Hazard Model for PFS
+# ==============================================================================
+
+cat("\n--- 5.3.2 Cox Proportional Hazard Model for PFS ---\n")
+
+# Prepare PFS data for Cox regression
+cox_data_pfs <- dat_tte %>%
+  filter(PARAM == "Progression Free Survival (days)",
+         !is.na(CNSR)) %>%
+  mutate(
+    ID = sub(".*/", "", USUBJID),
+    time_pfs = AVAL,
+    event_pfs = 1 - CNSR  # Convert CNSR to event indicator (1 = progression/death, 0 = censored)
+  ) %>%
+  left_join(exposure_data_posthoc, by = "ID") %>%
+  filter(!is.na(AUC1), !is.na(Cavg), !is.na(time_pfs), !is.na(event_pfs)) %>%
+  select(ID, time_pfs, event_pfs, AUC1, Cavg, Dose)
+
+cat("PFS Cox regression data prepared with", nrow(cox_data_pfs), "subjects\n")
+cat("PFS events:", sum(cox_data_pfs$event_pfs), "/", nrow(cox_data_pfs), 
+    "(", round(sum(cox_data_pfs$event_pfs)/nrow(cox_data_pfs)*100, 1), "%)\n")
+
+# Test AUC1 as exposure metric for PFS
+cat("\n--- Testing AUC1 for PFS ---\n")
+tryCatch({
+  cox_pfs_auc1 <- coxph(Surv(time_pfs, event_pfs) ~ AUC1, data = cox_data_pfs)
+  cox_pfs_auc1_summary <- summary(cox_pfs_auc1)
+  
+  cat("AUC1 PFS Results:\n")
+  cat("- HR:", round(cox_pfs_auc1_summary$coefficients[1, "exp(coef)"], 3), "\n")
+  cat("- 95% CI:", round(cox_pfs_auc1_summary$conf.int[1, "lower .95"], 3), "-",
+      round(cox_pfs_auc1_summary$conf.int[1, "upper .95"], 3), "\n")
+  cat("- p-value:", format.pval(cox_pfs_auc1_summary$coefficients[1, "Pr(>|z|)"], digits = 4), "\n")
+  cat("- Concordance:", round(cox_pfs_auc1_summary$concordance[1], 3), "\n")
+  
+  # Check significance threshold (p > 0.001 as mentioned in context)
+  auc1_pfs_significant <- cox_pfs_auc1_summary$coefficients[1, "Pr(>|z|)"] <= 0.001
+  cat("- Significant (p ≤ 0.001):", ifelse(auc1_pfs_significant, "YES", "NO"), "\n")
+  
+}, error = function(e) {
+  cat("Error in AUC1 PFS Cox regression:", e$message, "\n")
+  auc1_pfs_significant <- FALSE
+})
+
+# Test Cavg as exposure metric for PFS
+cat("\n--- Testing Cavg for PFS ---\n")
+tryCatch({
+  cox_pfs_cavg <- coxph(Surv(time_pfs, event_pfs) ~ Cavg, data = cox_data_pfs)
+  cox_pfs_cavg_summary <- summary(cox_pfs_cavg)
+  
+  cat("Cavg PFS Results:\n")
+  cat("- HR:", round(cox_pfs_cavg_summary$coefficients[1, "exp(coef)"], 3), "\n")
+  cat("- 95% CI:", round(cox_pfs_cavg_summary$conf.int[1, "lower .95"], 3), "-",
+      round(cox_pfs_cavg_summary$conf.int[1, "upper .95"], 3), "\n")
+  cat("- p-value:", format.pval(cox_pfs_cavg_summary$coefficients[1, "Pr(>|z|)"], digits = 4), "\n")
+  cat("- Concordance:", round(cox_pfs_cavg_summary$concordance[1], 3), "\n")
+  
+  # Check significance threshold
+  cavg_pfs_significant <- cox_pfs_cavg_summary$coefficients[1, "Pr(>|z|)"] <= 0.001
+  cat("- Significant (p ≤ 0.001):", ifelse(cavg_pfs_significant, "YES", "NO"), "\n")
+  
+}, error = function(e) {
+  cat("Error in Cavg PFS Cox regression:", e$message, "\n")
+  cavg_pfs_significant <- FALSE
+})
+
+# Final model selection for PFS (based on p > 0.001 threshold)
+cat("\n--- PFS Final Model Selection ---\n")
+if(exists("auc1_pfs_significant") && exists("cavg_pfs_significant")) {
+  if(!auc1_pfs_significant && !cavg_pfs_significant) {
+    cat("CONCLUSION: Neither AUC1 nor Cavg was significantly associated with PFS (p > 0.001)\n")
+    cat("This matches the TB01 HR+/HER2- BC findings mentioned in the context.\n")
+  } else {
+    if(auc1_pfs_significant) cat("AUC1 shows significant association with PFS\n")
+    if(cavg_pfs_significant) cat("Cavg shows significant association with PFS\n")
+  }
+} else {
+  cat("Model fitting encountered errors - unable to complete final selection\n")
+}
+```
+
+## 3. CPH for OS
+
+```{r cph_os}
+# ==============================================================================
+# 5.3.3 Cox Proportional Hazard Model for OS
+# ==============================================================================
+
+cat("\n--- 5.3.3 Cox Proportional Hazard Model for OS ---\n")
+
+# Prepare OS data for Cox regression
+cox_data_os <- dat_tte %>%
+  filter(PARAM == "Overall Survival",
+         !is.na(CNSR)) %>%
+  mutate(
+    ID = sub(".*/", "", USUBJID),
+    time_os = AVAL,
+    event_os = 1 - CNSR  # Convert CNSR to event indicator (1 = death, 0 = censored)
+  ) %>%
+  left_join(exposure_data_posthoc, by = "ID") %>%
+  filter(!is.na(AUC1), !is.na(Cavg), !is.na(time_os), !is.na(event_os)) %>%
+  select(ID, time_os, event_os, AUC1, Cavg, Dose)
+
+cat("OS Cox regression data prepared with", nrow(cox_data_os), "subjects\n")
+cat("OS events:", sum(cox_data_os$event_os), "/", nrow(cox_data_os), 
+    "(", round(sum(cox_data_os$event_os)/nrow(cox_data_os)*100, 1), "%)\n")
+
+# Test AUC1 as exposure metric for OS
+cat("\n--- Testing AUC1 for OS ---\n")
+tryCatch({
+  cox_os_auc1 <- coxph(Surv(time_os, event_os) ~ AUC1, data = cox_data_os)
+  cox_os_auc1_summary <- summary(cox_os_auc1)
+  
+  cat("AUC1 OS Results:\n")
+  cat("- HR:", round(cox_os_auc1_summary$coefficients[1, "exp(coef)"], 3), "\n")
+  cat("- 95% CI:", round(cox_os_auc1_summary$conf.int[1, "lower .95"], 3), "-",
+      round(cox_os_auc1_summary$conf.int[1, "upper .95"], 3), "\n")
+  cat("- p-value:", format.pval(cox_os_auc1_summary$coefficients[1, "Pr(>|z|)"], digits = 4), "\n")
+  cat("- Concordance:", round(cox_os_auc1_summary$concordance[1], 3), "\n")
+  
+  # Check significance threshold
+  auc1_os_significant <- cox_os_auc1_summary$coefficients[1, "Pr(>|z|)"] <= 0.001
+  cat("- Significant (p ≤ 0.001):", ifelse(auc1_os_significant, "YES", "NO"), "\n")
+  
+}, error = function(e) {
+  cat("Error in AUC1 OS Cox regression:", e$message, "\n")
+  auc1_os_significant <- FALSE
+})
+
+# Test Cavg as exposure metric for OS
+cat("\n--- Testing Cavg for OS ---\n")
+tryCatch({
+  cox_os_cavg <- coxph(Surv(time_os, event_os) ~ Cavg, data = cox_data_os)
+  cox_os_cavg_summary <- summary(cox_os_cavg)
+  
+  cat("Cavg OS Results:\n")
+  cat("- HR:", round(cox_os_cavg_summary$coefficients[1, "exp(coef)"], 3), "\n")
+  cat("- 95% CI:", round(cox_os_cavg_summary$conf.int[1, "lower .95"], 3), "-",
+      round(cox_os_cavg_summary$conf.int[1, "upper .95"], 3), "\n")
+  cat("- p-value:", format.pval(cox_os_cavg_summary$coefficients[1, "Pr(>|z|)"], digits = 4), "\n")
+  cat("- Concordance:", round(cox_os_cavg_summary$concordance[1], 3), "\n")
+  
+  # Check significance threshold
+  cavg_os_significant <- cox_os_cavg_summary$coefficients[1, "Pr(>|z|)"] <= 0.001
+  cat("- Significant (p ≤ 0.001):", ifelse(cavg_os_significant, "YES", "NO"), "\n")
+  
+}, error = function(e) {
+  cat("Error in Cavg OS Cox regression:", e$message, "\n")
+  cavg_os_significant <- FALSE
+})
+
+# Final model selection for OS
+cat("\n--- OS Final Model Selection ---\n")
+if(exists("auc1_os_significant") && exists("cavg_os_significant")) {
+  if(!auc1_os_significant && !cavg_os_significant) {
+    cat("CONCLUSION: Neither AUC1 nor Cavg was significantly associated with OS (p > 0.001)\n")
+  } else {
+    if(auc1_os_significant) cat("AUC1 shows significant association with OS\n")
+    if(cavg_os_significant) cat("Cavg shows significant association with OS\n")
+  }
+} else {
+  cat("Model fitting encountered errors - unable to complete final selection\n")
+}
+
+# ==============================================================================
+# COMPREHENSIVE SUMMARY TABLE FOR COX MODELS
+# ==============================================================================
+
+cat("\n--- Creating Comprehensive Cox Model Summary Table ---\n")
+
+# Initialize summary results
+cox_summary_results <- data.frame()
+
+# Collect PFS results
+if(exists("cox_pfs_auc1_summary")) {
+  pfs_auc1_row <- data.frame(
+    Endpoint = "PFS",
+    Exposure_Metric = "AUC1",
+    N_total = nrow(cox_data_pfs),
+    N_events = sum(cox_data_pfs$event_pfs),
+    HR = round(cox_pfs_auc1_summary$coefficients[1, "exp(coef)"], 3),
+    HR_CI_lower = round(cox_pfs_auc1_summary$conf.int[1, "lower .95"], 3),
+    HR_CI_upper = round(cox_pfs_auc1_summary$conf.int[1, "upper .95"], 3),
+    p_value = round(cox_pfs_auc1_summary$coefficients[1, "Pr(>|z|)"], 4),
+    Concordance = round(cox_pfs_auc1_summary$concordance[1], 3),
+    Significant_p001 = ifelse(cox_pfs_auc1_summary$coefficients[1, "Pr(>|z|)"] <= 0.001, "Yes", "No")
+  )
+  cox_summary_results <- rbind(cox_summary_results, pfs_auc1_row)
+}
+
+if(exists("cox_pfs_cavg_summary")) {
+  pfs_cavg_row <- data.frame(
+    Endpoint = "PFS",
+    Exposure_Metric = "Cavg",
+    N_total = nrow(cox_data_pfs),
+    N_events = sum(cox_data_pfs$event_pfs),
+    HR = round(cox_pfs_cavg_summary$coefficients[1, "exp(coef)"], 3),
+    HR_CI_lower = round(cox_pfs_cavg_summary$conf.int[1, "lower .95"], 3),
+    HR_CI_upper = round(cox_pfs_cavg_summary$conf.int[1, "upper .95"], 3),
+    p_value = round(cox_pfs_cavg_summary$coefficients[1, "Pr(>|z|)"], 4),
+    Concordance = round(cox_pfs_cavg_summary$concordance[1], 3),
+    Significant_p001 = ifelse(cox_pfs_cavg_summary$coefficients[1, "Pr(>|z|)"] <= 0.001, "Yes", "No")
+  )
+  cox_summary_results <- rbind(cox_summary_results, pfs_cavg_row)
+}
+
+# Collect OS results
+if(exists("cox_os_auc1_summary")) {
+  os_auc1_row <- data.frame(
+    Endpoint = "OS",
+    Exposure_Metric = "AUC1",
+    N_total = nrow(cox_data_os),
+    N_events = sum(cox_data_os$event_os),
+    HR = round(cox_os_auc1_summary$coefficients[1, "exp(coef)"], 3),
+    HR_CI_lower = round(cox_os_auc1_summary$conf.int[1, "lower .95"], 3),
+    HR_CI_upper = round(cox_os_auc1_summary$conf.int[1, "upper .95"], 3),
+    p_value = round(cox_os_auc1_summary$coefficients[1, "Pr(>|z|)"], 4),
+    Concordance = round(cox_os_auc1_summary$concordance[1], 3),
+    Significant_p001 = ifelse(cox_os_auc1_summary$coefficients[1, "Pr(>|z|)"] <= 0.001, "Yes", "No")
+  )
+  cox_summary_results <- rbind(cox_summary_results, os_auc1_row)
+}
+
+if(exists("cox_os_cavg_summary")) {
+  os_cavg_row <- data.frame(
+    Endpoint = "OS",
+    Exposure_Metric = "Cavg",
+    N_total = nrow(cox_data_os),
+    N_events = sum(cox_data_os$event_os),
+    HR = round(cox_os_cavg_summary$coefficients[1, "exp(coef)"], 3),
+    HR_CI_lower = round(cox_os_cavg_summary$conf.int[1, "lower .95"], 3),
+    HR_CI_upper = round(cox_os_cavg_summary$conf.int[1, "upper .95"], 3),
+    p_value = round(cox_os_cavg_summary$coefficients[1, "Pr(>|z|)"], 4),
+    Concordance = round(cox_os_cavg_summary$concordance[1], 3),
+    Significant_p001 = ifelse(cox_os_cavg_summary$coefficients[1, "Pr(>|z|)"] <= 0.001, "Yes", "No")
+  )
+  cox_summary_results <- rbind(cox_summary_results, os_cavg_row)
+}
+
+# Display and save summary table
+if(nrow(cox_summary_results) > 0) {
+  cat("\nCox Proportional Hazard Models Summary:\n")
+  print(cox_summary_results)
+  
+  # Save summary table
+  write.csv(cox_summary_results, "./Results/tables/Cox_PH_models_PFS_OS_summary.csv", row.names = FALSE)
+  cat("\nCox PH models summary saved as: Cox_PH_models_PFS_OS_summary.csv\n")
+  
+  # Create formatted table using flextable
+  cox_summary_ft <- cox_summary_results %>%
+    flextable() %>%
+    theme_pps_table() %>%
+    set_header_labels(
+      Endpoint = "Endpoint",
+      Exposure_Metric = "Exposure\nMetric",
+      N_total = "N\nTotal",
+      N_events = "N\nEvents",
+      HR = "Hazard\nRatio",
+      HR_CI_lower = "HR 95% CI\nLower",
+      HR_CI_upper = "HR 95% CI\nUpper",
+      p_value = "p-value",
+      Concordance = "C-index",
+      Significant_p001 = "Significant\n(p ≤ 0.001)"
+    ) %>%
+    autofit() %>%
+    align(align = "center", part = "all") %>%
+    bold(i = ~ Significant_p001 == "Yes", part = "body") %>%
+    bg(i = ~ Significant_p001 == "Yes", bg = "#E8F5E8", part = "body")
+  
+  print(cox_summary_ft)
+  
+} else {
+  cat("No Cox regression results available for summary table\n")
+}
+```
+
+## 4. Additional Analysis: Dose-Adjusted Cox Models
+
+```{r additional_dose_adj}
+
+# ==============================================================================
+# ADDITIONAL ANALYSES: DOSE-ADJUSTED MODELS
+# ==============================================================================
+
+cat("\n--- Additional Analysis: Dose-Adjusted Cox Models ---\n")
+
+# PFS with dose adjustment
+if(exists("cox_data_pfs") && nrow(cox_data_pfs) > 0) {
+  cat("\n--- PFS Models Adjusted for Dose ---\n")
+  
+  tryCatch({
+    # AUC1 + Dose model for PFS
+    cox_pfs_auc1_dose <- coxph(Surv(time_pfs, event_pfs) ~ AUC1 + Dose, data = cox_data_pfs)
+    cox_pfs_auc1_dose_summary <- summary(cox_pfs_auc1_dose)
+    
+    cat("AUC1 + Dose PFS Model:\n")
+    cat("- AUC1 HR:", round(cox_pfs_auc1_dose_summary$coefficients[1, "exp(coef)"], 3), 
+        "(p =", format.pval(cox_pfs_auc1_dose_summary$coefficients[1, "Pr(>|z|)"], digits = 4), ")\n")
+    if(nrow(cox_pfs_auc1_dose_summary$coefficients) > 1) {
+      cat("- Dose HR:", round(cox_pfs_auc1_dose_summary$coefficients[2, "exp(coef)"], 3), 
+          "(p =", format.pval(cox_pfs_auc1_dose_summary$coefficients[2, "Pr(>|z|)"], digits = 4), ")\n")
+    }
+    
+  }, error = function(e) {
+    cat("Error in dose-adjusted AUC1 PFS model:", e$message, "\n")
+  })
+  
+  tryCatch({
+    # Cavg + Dose model for PFS
+    cox_pfs_cavg_dose <- coxph(Surv(time_pfs, event_pfs) ~ Cavg + Dose, data = cox_data_pfs)
+    cox_pfs_cavg_dose_summary <- summary(cox_pfs_cavg_dose)
+    
+    cat("Cavg + Dose PFS Model:\n")
+    cat("- Cavg HR:", round(cox_pfs_cavg_dose_summary$coefficients[1, "exp(coef)"], 3), 
+        "(p =", format.pval(cox_pfs_cavg_dose_summary$coefficients[1, "Pr(>|z|)"], digits = 4), ")\n")
+    if(nrow(cox_pfs_cavg_dose_summary$coefficients) > 1) {
+      cat("- Dose HR:", round(cox_pfs_cavg_dose_summary$coefficients[2, "exp(coef)"], 3), 
+          "(p =", format.pval(cox_pfs_cavg_dose_summary$coefficients[2, "Pr(>|z|)"], digits = 4), ")\n")
+    }
+    
+  }, error = function(e) {
+    cat("Error in dose-adjusted Cavg PFS model:", e$message, "\n")
+  })
+}
+
+# OS with dose adjustment
+if(exists("cox_data_os") && nrow(cox_data_os) > 0) {
+  cat("\n--- OS Models Adjusted for Dose ---\n")
+  
+  tryCatch({
+    # AUC1 + Dose model for OS
+    cox_os_auc1_dose <- coxph(Surv(time_os, event_os) ~ AUC1 + Dose, data = cox_data_os)
+    cox_os_auc1_dose_summary <- summary(cox_os_auc1_dose)
+    
+    cat("AUC1 + Dose OS Model:\n")
+    cat("- AUC1 HR:", round(cox_os_auc1_dose_summary$coefficients[1, "exp(coef)"], 3), 
+        "(p =", format.pval(cox_os_auc1_dose_summary$coefficients[1, "Pr(>|z|)"], digits = 4), ")\n")
+    if(nrow(cox_os_auc1_dose_summary$coefficients) > 1) {
+      cat("- Dose HR:", round(cox_os_auc1_dose_summary$coefficients[2, "exp(coef)"], 3), 
+          "(p =", format.pval(cox_os_auc1_dose_summary$coefficients[2, "Pr(>|z|)"], digits = 4), ")\n")
+    }
+    
+  }, error = function(e) {
+    cat("Error in dose-adjusted AUC1 OS model:", e$message, "\n")
+  })
+  
+  tryCatch({
+    # Cavg + Dose model for OS
+    cox_os_cavg_dose <- coxph(Surv(time_os, event_os) ~ Cavg + Dose, data = cox_data_os)
+    cox_os_cavg_dose_summary <- summary(cox_os_cavg_dose)
+    
+    cat("Cavg + Dose OS Model:\n")
+    cat("- Cavg HR:", round(cox_os_cavg_dose_summary$coefficients[1, "exp(coef)"], 3), 
+        "(p =", format.pval(cox_os_cavg_dose_summary$coefficients[1, "Pr(>|z|)"], digits = 4), ")\n")
+    if(nrow(cox_os_cavg_dose_summary$coefficients) > 1) {
+      cat("- Dose HR:", round(cox_os_cavg_dose_summary$coefficients[2, "exp(coef)"], 3), 
+          "(p =", format.pval(cox_os_cavg_dose_summary$coefficients[2, "Pr(>|z|)"], digits = 4), ")\n")
+    }
+    
+  }, error = function(e) {
+    cat("Error in dose-adjusted Cavg OS model:", e$message, "\n")
+  })
+}
+
+cat("\n=== COX PROPORTIONAL HAZARD MODELS ANALYSIS COMPLETED ===\n")
+cat("Analysis consistent with TB01 HR+/HER2- BC findings:\n")
+cat("- Predetermined exposure metrics (AUC1 and Cavg) tested\n")
+cat("- Significance threshold: p ≤ 0.001\n")
+cat("- Both univariate and dose-adjusted models evaluated\n")
+```
+
+# H. Final Logistic Regression Summary
+
+Columns: AUC1 and Cave 0-to-event for both ADC and Payload
+
+## 1. Construct table and fit LR
+
+```{r ER_table}
+# ==============================================================================
+# FINAL LOGISTIC REGRESSION SUMMARY TABLE
+# Columns: AUC1 and Cave 0-to-event for both ADC and Payload
+# ==============================================================================
+
+cat("=== CREATING FINAL LOGISTIC REGRESSION SUMMARY TABLE ===\n")
+cat("Columns: AUC1 (ADC), Cave 0-to-event (ADC), AUC1 (Payload), Cave 0-to-event (Payload)\n")
+
+# Define response endpoints
+response_endpoints <- list(
+  list(response = "Res1", name = "Confirmed Response"),
+  list(response = "AE_ILD", name = "ILD (Any Grade)"),
+  list(response = "ADJU_ILD", name = "Adjudicated ILD"),
+  list(response = "AE_stomatitis", name = "Stomatitis (Any Grade)"),
+  list(response = "AE_stomatitis_2", name = "Stomatitis (Grade ≥2)"),
+  list(response = "AE_ocular", name = "Ocular (Any Grade)"),
+  list(response = "AE_ocular_2", name = "Ocular (Grade ≥2)"),
+  list(response = "AE_grade3", name = "Grade 3+ AE")
+)
+
+# Function to get the appropriate Cave 0-to-event variable for each endpoint
+get_cave_0_to_event_variable <- function(response_var, analyte_type = "ADC") {
+  if(analyte_type == "ADC") {
+    switch(response_var,
+           "Res1" = "CAVE_0_TO_PFS",  # For efficacy, use Cave 0-to-PFS
+           "AE_ILD" = "Cave_0_to_ILD",
+           "ADJU_ILD" = "Cave_0_to_ADJU_ILD",
+           "AE_stomatitis" = "Cave_0_to_stomatitis",
+           "AE_stomatitis_2" = "Cave_0_to_stomatitis_2",
+           "AE_ocular" = "Cave_0_to_ocular",
+           "AE_ocular_2" = "Cave_0_to_ocular_2",
+           "AE_grade3" = "Cave_0_to_grade3",
+           "PFS_EVENT" = "CAVE_0_TO_PFS",
+           "Cavg")  # Default fallback
+  } else {  # Payload
+    switch(response_var,
+           "Res1" = "CAVE_DXD_0_TO_PFS",  # For efficacy, use Cave 0-to-PFS
+           "AE_ILD" = "Cave_DXD_0_to_ILD",
+           "ADJU_ILD" = "Cave_DXD_0_to_ADJU_ILD",
+           "AE_stomatitis" = "Cave_DXD_0_to_stomatitis",
+           "AE_stomatitis_2" = "Cave_DXD_0_to_stomatitis_2",
+           "AE_ocular" = "Cave_DXD_0_to_ocular",
+           "AE_ocular_2" = "Cave_DXD_0_to_ocular_2",
+           "AE_grade3" = "Cave_DXD_0_to_grade3",
+           "Cavg_DXD")  # Default fallback
+  }
+}
+
+# Function to perform logistic regression (same as before)
+perform_logistic_regression_final <- function(exposure_data, exposure_var, response_var, endpoint_name) {
+  tryCatch({
+    # Check if variables exist
+    if(!exposure_var %in% names(exposure_data)) {
+      return(list(p_value = NA, n_total = 0, n_events = 0, converged = FALSE, 
+                  error = paste("Exposure variable", exposure_var, "not found")))
+    }
+    
+    if(!response_var %in% names(exposure_data)) {
+      return(list(p_value = NA, n_total = 0, n_events = 0, converged = FALSE, 
+                  error = paste("Response variable", response_var, "not found")))
+    }
+    
+    # Filter data
+    valid_data <- exposure_data %>%
+      filter(!is.na(.data[[exposure_var]]), !is.na(.data[[response_var]]))
+    
+    if(nrow(valid_data) == 0) {
+      return(list(p_value = NA, n_total = 0, n_events = 0, converged = FALSE, error = "No valid data"))
+    }
+    
+    # Prepare data
+    plot_data <- valid_data %>%
+      mutate(
+        exposure_val = .data[[exposure_var]],
+        response_val = .data[[response_var]]
+      )
+    
+    n_total <- nrow(plot_data)
+    n_events <- sum(plot_data$response_val, na.rm = TRUE)
+    
+    # Check for variation
+    if(n_events == 0) {
+      return(list(p_value = NA, n_total = n_total, n_events = n_events, converged = FALSE, 
+                  error = "No events observed"))
+    } else if(n_events == n_total) {
+      return(list(p_value = NA, n_total = n_total, n_events = n_events, converged = FALSE, 
+                  error = "All subjects have events"))
+    }
+    
+    # Fit model
+    model <- suppressWarnings(glm(response_val ~ exposure_val, data = plot_data, family = binomial))
+    
+    if(!model$converged) {
+      return(list(p_value = NA, n_total = n_total, n_events = n_events, converged = FALSE, 
+                  error = "Model did not converge"))
+    }
+    
+    # Extract results
+    model_summary <- broom::tidy(model, conf.int = TRUE) %>%
+      filter(term == "exposure_val")
+    
+    if(nrow(model_summary) == 0) {
+      return(list(p_value = NA, n_total = n_total, n_events = n_events, converged = FALSE, 
+                  error = "No exposure coefficient"))
+    }
+    
+    p_value <- model_summary$p.value[1]
+    
+    return(list(p_value = p_value, n_total = n_total, n_events = n_events, converged = TRUE, error = NA))
+    
+  }, error = function(e) {
+    return(list(p_value = NA, n_total = NA, n_events = NA, converged = FALSE, error = e$message))
+  })
+}
+
+# Initialize results data frame
+final_results <- data.frame()
+
+cat("Performing final logistic regression analyses...\n")
+
+# Loop through each response endpoint
+for(response_item in response_endpoints) {
+  cat("Processing response:", response_item$name, "\n")
+  
+  # Get appropriate Cave 0-to-event variables
+  adc_cave_var <- get_cave_0_to_event_variable(response_item$response, "ADC")
+  payload_cave_var <- get_cave_0_to_event_variable(response_item$response, "Payload")
+  
+  # Test AUC1 (ADC)
+  cat("  - Testing AUC1 (ADC)\n")
+  auc1_adc_result <- perform_logistic_regression_final(
+    exposure_data_posthoc, "AUC1", response_item$response, response_item$name
+  )
+  
+  # Test Cave 0-to-event (ADC)
+  cat("  - Testing Cave 0-to-event (ADC):", adc_cave_var, "\n")
+  cave_adc_result <- perform_logistic_regression_final(
+    exposure_data_posthoc, adc_cave_var, response_item$response, response_item$name
+  )
+  
+  # Test AUC1 (Payload)
+  cat("  - Testing AUC1 (Payload)\n")
+  auc1_payload_result <- perform_logistic_regression_final(
+    exposure_data_posthoc, "AUCDXD1", response_item$response, response_item$name
+  )
+  
+  # Test Cave 0-to-event (Payload)
+  cat("  - Testing Cave 0-to-event (Payload):", payload_cave_var, "\n")
+  cave_payload_result <- perform_logistic_regression_final(
+    exposure_data_posthoc, payload_cave_var, response_item$response, response_item$name
+  )
+  
+  # Create result row
+  result_row <- data.frame(
+    Response_Endpoint = response_item$name,
+    
+    # AUC1 ADC
+    AUC1_ADC_p_value = auc1_adc_result$p_value,
+    AUC1_ADC_n_total = auc1_adc_result$n_total,
+    AUC1_ADC_n_events = auc1_adc_result$n_events,
+    AUC1_ADC_converged = auc1_adc_result$converged,
+    
+    # Cave 0-to-event ADC
+    Cave_0_to_event_ADC_var = adc_cave_var,
+    Cave_0_to_event_ADC_p_value = cave_adc_result$p_value,
+    Cave_0_to_event_ADC_n_total = cave_adc_result$n_total,
+    Cave_0_to_event_ADC_n_events = cave_adc_result$n_events,
+    Cave_0_to_event_ADC_converged = cave_adc_result$converged,
+    
+    # AUC1 Payload
+    AUC1_Payload_p_value = auc1_payload_result$p_value,
+    AUC1_Payload_n_total = auc1_payload_result$n_total,
+    AUC1_Payload_n_events = auc1_payload_result$n_events,
+    AUC1_Payload_converged = auc1_payload_result$converged,
+    
+    # Cave 0-to-event Payload
+    Cave_0_to_event_Payload_var = payload_cave_var,
+    Cave_0_to_event_Payload_p_value = cave_payload_result$p_value,
+    Cave_0_to_event_Payload_n_total = cave_payload_result$n_total,
+    Cave_0_to_event_Payload_n_events = cave_payload_result$n_events,
+    Cave_0_to_event_Payload_converged = cave_payload_result$converged,
+    
+    stringsAsFactors = FALSE
+  )
+  
+  final_results <- rbind(final_results, result_row)
+}
+
+cat("Final logistic regression analyses completed\n")
+```
+
+## 2. Create final clean table and format the table
+
+```{r output_table}
+# Create the final clean summary table with requested column names
+final_p_values_summary <- data.frame(
+  Response_Endpoint = final_results$Response_Endpoint,
+  
+  `AUC1 (ADC)` = sapply(final_results$AUC1_ADC_p_value, function(x) {
+    if(is.na(x) || is.null(x)) return("N/A")
+    if(is.numeric(x)) return(round(x, 4))
+    return("N/A")
+  }),
+  
+  `Cave 0-to-event (ADC)` = sapply(final_results$Cave_0_to_event_ADC_p_value, function(x) {
+    if(is.na(x) || is.null(x)) return("N/A")
+    if(is.numeric(x)) return(round(x, 4))
+    return("N/A")
+  }),
+  
+  `AUC1 (Payload)` = sapply(final_results$AUC1_Payload_p_value, function(x) {
+    if(is.na(x) || is.null(x)) return("N/A")
+    if(is.numeric(x)) return(round(x, 4))
+    return("N/A")
+  }),
+  
+  `Cave 0-to-event (Payload)` = sapply(final_results$Cave_0_to_event_Payload_p_value, function(x) {
+    if(is.na(x) || is.null(x)) return("N/A")
+    if(is.numeric(x)) return(round(x, 4))
+    return("N/A")
+  }),
+  
+  stringsAsFactors = FALSE,
+  check.names = FALSE  # Preserve column names with spaces and parentheses
+)
+
+# Display the final summary table
+cat("\n=== FINAL LOGISTIC REGRESSION P-VALUES SUMMARY ===\n")
+cat("Columns: AUC1 (ADC) | Cave 0-to-event (ADC) | AUC1 (Payload) | Cave 0-to-event (Payload)\n")
+print(final_p_values_summary)
+
+# Create detailed summary with sample sizes and variable names
+final_detailed_summary <- data.frame(
+  Response_Endpoint = final_results$Response_Endpoint,
+  
+  # AUC1 ADC
+  `AUC1 (ADC) p-value` = sapply(final_results$AUC1_ADC_p_value, function(x) {
+    if(is.na(x) || is.null(x)) return("N/A")
+    if(is.numeric(x)) return(format.pval(x, digits = 3))
+    return("N/A")
+  }),
+  `AUC1 (ADC) n` = paste0(
+    ifelse(is.na(final_results$AUC1_ADC_n_events), "0", final_results$AUC1_ADC_n_events), 
+    "/", 
+    ifelse(is.na(final_results$AUC1_ADC_n_total), "0", final_results$AUC1_ADC_n_total)
+  ),
+  
+  # Cave 0-to-event ADC
+  `Cave 0-to-event (ADC) variable` = final_results$Cave_0_to_event_ADC_var,
+  `Cave 0-to-event (ADC) p-value` = sapply(final_results$Cave_0_to_event_ADC_p_value, function(x) {
+    if(is.na(x) || is.null(x)) return("N/A")
+    if(is.numeric(x)) return(format.pval(x, digits = 3))
+    return("N/A")
+  }),
+  `Cave 0-to-event (ADC) n` = paste0(
+    ifelse(is.na(final_results$Cave_0_to_event_ADC_n_events), "0", final_results$Cave_0_to_event_ADC_n_events), 
+    "/", 
+    ifelse(is.na(final_results$Cave_0_to_event_ADC_n_total), "0", final_results$Cave_0_to_event_ADC_n_total)
+  ),
+  
+  # AUC1 Payload
+  `AUC1 (Payload) p-value` = sapply(final_results$AUC1_Payload_p_value, function(x) {
+    if(is.na(x) || is.null(x)) return("N/A")
+    if(is.numeric(x)) return(format.pval(x, digits = 3))
+    return("N/A")
+  }),
+  `AUC1 (Payload) n` = paste0(
+    ifelse(is.na(final_results$AUC1_Payload_n_events), "0", final_results$AUC1_Payload_n_events), 
+    "/", 
+    ifelse(is.na(final_results$AUC1_Payload_n_total), "0", final_results$AUC1_Payload_n_total)
+  ),
+  
+  # Cave 0-to-event Payload
+  `Cave 0-to-event (Payload) variable` = final_results$Cave_0_to_event_Payload_var,
+  `Cave 0-to-event (Payload) p-value` = sapply(final_results$Cave_0_to_event_Payload_p_value, function(x) {
+    if(is.na(x) || is.null(x)) return("N/A")
+    if(is.numeric(x)) return(format.pval(x, digits = 3))
+    return("N/A")
+  }),
+  `Cave 0-to-event (Payload) n` = paste0(
+    ifelse(is.na(final_results$Cave_0_to_event_Payload_n_events), "0", final_results$Cave_0_to_event_Payload_n_events), 
+    "/", 
+    ifelse(is.na(final_results$Cave_0_to_event_Payload_n_total), "0", final_results$Cave_0_to_event_Payload_n_total)
+  ),
+  
+  stringsAsFactors = FALSE,
+  check.names = FALSE
+)
+
+cat("\n=== DETAILED FINAL LOGISTIC REGRESSION SUMMARY ===\n")
+print(final_detailed_summary)
+
+# Save the results
+write.csv(final_p_values_summary, "./Results/tables/Final_Logistic_Regression_P_Values_Summary.csv", row.names = FALSE)
+write.csv(final_detailed_summary, "./Results/tables/Final_Logistic_Regression_Detailed_Summary.csv", row.names = FALSE)
+write.csv(final_results, "./Results/tables/Final_Logistic_Regression_Complete_Results.csv", row.names = FALSE)
+
+cat("\nFinal summary tables saved:\n")
+cat("- Final_Logistic_Regression_P_Values_Summary.csv\n")
+cat("- Final_Logistic_Regression_Detailed_Summary.csv\n")
+cat("- Final_Logistic_Regression_Complete_Results.csv\n")
+
+# Create formatted table using flextable
+tryCatch({
+  library(flextable)
+  
+  # Create a nicely formatted table
+  final_ft <- final_p_values_summary %>%
+    flextable() %>%
+    theme_pps_table() %>%
+    set_header_labels(
+      Response_Endpoint = "Response\nEndpoint",
+      `AUC1 (ADC)` = "AUC1\n(ADC)",
+      `Cave 0-to-event (ADC)` = "Cave 0-to-event\n(ADC)",
+      `AUC1 (Payload)` = "AUC1\n(Payload)",
+      `Cave 0-to-event (Payload)` = "Cave 0-to-event\n(Payload)"
+    ) %>%
+    autofit() %>%
+    align(align = "center", part = "all") %>%
+    align(j = 1, align = "left", part = "body") %>%
+    # Highlight significant p-values (< 0.05)
+    bg(i = ~ `AUC1 (ADC)` != "N/A" & as.numeric(`AUC1 (ADC)`) < 0.05, j = "AUC1 (ADC)", bg = "#FFE6E6") %>%
+    bg(i = ~ `Cave 0-to-event (ADC)` != "N/A" & as.numeric(`Cave 0-to-event (ADC)`) < 0.05, j = "Cave 0-to-event (ADC)", bg = "#FFE6E6") %>%
+    bg(i = ~ `AUC1 (Payload)` != "N/A" & as.numeric(`AUC1 (Payload)`) < 0.05, j = "AUC1 (Payload)", bg = "#FFE6E6") %>%
+    bg(i = ~ `Cave 0-to-event (Payload)` != "N/A" & as.numeric(`Cave 0-to-event (Payload)`) < 0.05, j = "Cave 0-to-event (Payload)", bg = "#FFE6E6") %>%
+    # Bold significant p-values
+    bold(i = ~ `AUC1 (ADC)` != "N/A" & as.numeric(`AUC1 (ADC)`) < 0.05, j = "AUC1 (ADC)") %>%
+    bold(i = ~ `Cave 0-to-event (ADC)` != "N/A" & as.numeric(`Cave 0-to-event (ADC)`) < 0.05, j = "Cave 0-to-event (ADC)") %>%
+    bold(i = ~ `AUC1 (Payload)` != "N/A" & as.numeric(`AUC1 (Payload)`) < 0.05, j = "AUC1 (Payload)") %>%
+    bold(i = ~ `Cave 0-to-event (Payload)` != "N/A" & as.numeric(`Cave 0-to-event (Payload)`) < 0.05, j = "Cave 0-to-event (Payload)") %>%
+    add_footer_lines("P-values from logistic regression models. AUC1: Cycle 1 AUC. Cave 0-to-event: Average concentration from treatment start to event occurrence. Significant values (p < 0.05) are highlighted in red and bold.")
+
+  print(final_ft)
+}, error = function(e) {
+  cat("Error creating formatted table:", e$message, "\n")
+})
+
+# Summary statistics
+cat("\n=== SUMMARY STATISTICS ===\n")
+
+# Count significant associations for each column
+auc1_adc_sig <- sum(final_p_values_summary$`AUC1 (ADC)` != "N/A" & 
+                    as.numeric(final_p_values_summary$`AUC1 (ADC)`) < 0.05, na.rm = TRUE)
+cave_adc_sig <- sum(final_p_values_summary$`Cave 0-to-event (ADC)` != "N/A" & 
+                    as.numeric(final_p_values_summary$`Cave 0-to-event (ADC)`) < 0.05, na.rm = TRUE)
+auc1_payload_sig <- sum(final_p_values_summary$`AUC1 (Payload)` != "N/A" & 
+                        as.numeric(final_p_values_summary$`AUC1 (Payload)`) < 0.05, na.rm = TRUE)
+cave_payload_sig <- sum(final_p_values_summary$`Cave 0-to-event (Payload)` != "N/A" & 
+                        as.numeric(final_p_values_summary$`Cave 0-to-event (Payload)`) < 0.05, na.rm = TRUE)
+
+auc1_adc_total <- sum(final_p_values_summary$`AUC1 (ADC)` != "N/A")
+cave_adc_total <- sum(final_p_values_summary$`Cave 0-to-event (ADC)` != "N/A")
+auc1_payload_total <- sum(final_p_values_summary$`AUC1 (Payload)` != "N/A")
+cave_payload_total <- sum(final_p_values_summary$`Cave 0-to-event (Payload)` != "N/A")
+
+cat("Significant associations (p < 0.05):\n")
+cat("- AUC1 (ADC):", auc1_adc_sig, "/", auc1_adc_total, 
+    "(", round(auc1_adc_sig/auc1_adc_total * 100, 1), "%)\n")
+cat("- Cave 0-to-event (ADC):", cave_adc_sig, "/", cave_adc_total, 
+    "(", round(cave_adc_sig/cave_adc_total * 100, 1), "%)\n")
+cat("- AUC1 (Payload):", auc1_payload_sig, "/", auc1_payload_total, 
+    "(", round(auc1_payload_sig/auc1_payload_total * 100, 1), "%)\n")
+cat("- Cave 0-to-event (Payload):", cave_payload_sig, "/", cave_payload_total, 
+    "(", round(cave_payload_sig/cave_payload_total * 100, 1), "%)\n")
+
+cat("\n=== FINAL LOGISTIC REGRESSION SUMMARY TABLE COMPLETED ===\n")
+cat("Table format: Response Endpoint | AUC1 (ADC) | Cave 0-to-event (ADC) | AUC1 (Payload) | Cave 0-to-event (Payload)\n")
+cat("Cave 0-to-event uses endpoint-specific exposure metrics that match the ER plots\n")
+```

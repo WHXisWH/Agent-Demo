@@ -1,0 +1,31 @@
+# Reproducible external checkouts are intentionally not product source.
+external_repos/
+
+# Local runtime and evaluation state.
+.keiji/
+evals/_runs/
+
+# Dependencies and build output.
+node_modules/
+dist/
+build/
+coverage/
+.cache/
+
+# Local environment and secrets.
+.env
+.env.*
+!.env.example
+/env
+
+# Editor and operating-system state.
+.vscode/
+.idea/
+.claude/
+.DS_Store
+Thumbs.db
+
+# Logs and temporary files.
+*.log
+*.tmp
+*.temp

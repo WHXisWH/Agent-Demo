@@ -1,0 +1,13 @@
+{
+  "name": "@er-agent/tool-runtime",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@er-agent/protocol": "*",
+    "zod": "^3.25.67"
+  }
+}
